@@ -1,4 +1,4 @@
-﻿// Perfect Adaptive Sync: pontos Hz, CRU timingok, EDID (Windows + CRU override), skalazas, szinformatum, modok, RTSS cap.
+// Perfect Adaptive Sync: pontos Hz, CRU timingok, EDID (Windows + CRU override), skalazas, szinformatum, modok, RTSS cap.
 // Build: build.bat (a Windows beepitett C# 5 forditojaval, nem kell SDK)
 using System;
 using System.Collections.Generic;
@@ -7,7 +7,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
-using System.IO.MemoryMappedFiles;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -87,8 +86,6 @@ public static class Native {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibrary(string path);
   [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)] public static extern IntPtr GetProcAddress(IntPtr h, string name);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
 }
 
@@ -858,66 +855,6 @@ public static class Rtss {
   }
 }
 
-// RTSS shared memory: az eppen futo jatek FPS-e es frametime-ja
-public static class RtssLive {
-  public class Sample { public string App; public double Fps, FrameTimeMs; public uint Pid, T1; }
-  static MemoryMappedFile mmf;
-  static MemoryMappedViewAccessor acc;
-  static uint lastT1, curPid;
-  static int lastChange, failedAt = Environment.TickCount - 1000;
-
-  // tobb hookolt app kozul: az eloterben levo > a mostani (amig frissul) > a legfrissebb; kulonben a grafikon ugralna koztuk
-  public static Sample Pick(List<Sample> all, uint fg, uint cur) {
-    Sample best = null, f = null, c = null;
-    foreach (var s in all) {
-      if (best == null || s.T1 >= best.T1) best = s;
-      if (s.Pid == fg) f = s;
-      if (s.Pid == cur) c = s;
-    }
-    if (f != null && best.T1 - f.T1 < 2000) return f;
-    if (c != null && best.T1 - c.T1 < 2000) return c;
-    return best;
-  }
-
-  // shortcut: ~60/s mintavetelezi az RTSS utolso frametime-jat, nem minden frame-et; frame-pontos elemzeshez PresentMon kellene
-  public static Sample Read() {
-    if (acc == null && Environment.TickCount - failedAt < 1000) return null;  // RTSS nem fut: eleg masodpercenkent ujraprobalni
-    try {
-      if (acc == null) {
-        mmf = MemoryMappedFile.OpenExisting("RTSSSharedMemoryV2", MemoryMappedFileRights.Read);
-        acc = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
-      }
-      if (acc.ReadUInt32(0) != 0x52545353) return null;  // 'RTSS'
-      uint es = acc.ReadUInt32(8), ao = acc.ReadUInt32(12), n = acc.ReadUInt32(16);
-      var all = new List<Sample>();
-      for (uint i = 0; i < n; i++) {
-        long o = ao + (long)i * es;  // RTSS_SHARED_MEMORY_APP_ENTRY
-        uint pid = acc.ReadUInt32(o);
-        if (pid == 0) continue;
-        uint t0 = acc.ReadUInt32(o + 268), t1 = acc.ReadUInt32(o + 272), fr = acc.ReadUInt32(o + 276), ft = acc.ReadUInt32(o + 280);
-        if (fr == 0 || t1 <= t0) continue;
-        var nb = new byte[260];
-        acc.ReadArray(o + 4, nb, 0, 260);
-        all.Add(new Sample { Pid = pid, T1 = t1, App = System.IO.Path.GetFileName(Encoding.ASCII.GetString(nb).Split('\0')[0]), Fps = 1000.0 * fr / (t1 - t0), FrameTimeMs = ft / 1000.0 });
-      }
-      uint fg;
-      Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out fg);
-      Sample best = Pick(all, fg, curPid);
-      uint bestT = best == null ? 0 : best.T1;
-      if (best != null) curPid = best.Pid;
-      int now = Environment.TickCount;
-      if (bestT != lastT1) { lastT1 = bestT; lastChange = now; }
-      return best != null && now - lastChange < 2000 ? best : null;  // 2 mp ota nem frissult -> nincs aktiv jatek
-    } catch {
-      if (acc != null) acc.Dispose();
-      if (mmf != null) mmf.Dispose();
-      acc = null; mmf = null;
-      failedAt = Environment.TickCount;
-      return null;
-    }
-  }
-}
-
 // a program sajat beallitasai
 public static class Settings {
   const string Key = @"HKEY_CURRENT_USER\Software\PerfectAdaptiveSync";
@@ -1048,19 +985,20 @@ public static class Win {
 class MainForm : Form {
   static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
-  // ---------- tema: vilagos / sotet, meleg "editorial" szinek ----------
+  // ---------- tema: vilagos (meleg "editorial") / sotet (GitHub dark) ----------
   static bool dark;
-  static Color Bg, CardBg, Border, Soft, ChipBg, DimChip, Fg, Muted, Accent, Yellow, Orange, Warn, OnAccent = Color.White;
+  static Color Bg, CardBg, Border, Soft, ChipBg, DimChip, Fg, Muted, Accent, Primary, Yellow, Orange, Warn, OnAccent = Color.White;  // Primary: teli gomb / aktiv chip, rajta OnAccent
   static Color C(int rgb) { return Color.FromArgb(rgb >> 16, (rgb >> 8) & 255, rgb & 255); }
   static Color Mix(Color a, Color b, double t) { return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t)); }
   static void Theme(bool d) {
     dark = d;
     if (d) {
-      Bg = C(0x161614); CardBg = C(0x1F1F1C); Border = C(0x302F2B); Soft = C(0x282824); ChipBg = C(0x2D2C28); DimChip = C(0x222220);
-      Fg = C(0xECEBE6); Muted = C(0x9C9A91); Accent = C(0x7DB58C); Yellow = C(0xDDB55E); Orange = C(0xE29B6A); Warn = C(0xE2826F); OnAccent = C(0x14140F);
+      // GitHub "dark default" paletta
+      Bg = C(0x0D1117); CardBg = C(0x161B22); Border = C(0x30363D); Soft = C(0x21262D); ChipBg = C(0x21262D); DimChip = C(0x161B22);
+      Fg = C(0xE6EDF3); Muted = C(0x8B949E); Accent = C(0x3FB950); Primary = C(0x238636); Yellow = C(0xD29922); Orange = C(0xDB6D28); Warn = C(0xF85149);
     } else {
       Bg = C(0xF7F6F2); CardBg = C(0xFFFFFF); Border = C(0xE6E4DE); Soft = C(0xF2F1EC); ChipBg = C(0xEFEEE9); DimChip = C(0xF8F7F4);
-      Fg = C(0x2A2A27); Muted = C(0x8A877F); Accent = C(0x4F7D5C); Yellow = C(0xB98F2E); Orange = C(0xC27440); Warn = C(0xC25C4A); OnAccent = Color.White;
+      Fg = C(0x2A2A27); Muted = C(0x8A877F); Accent = C(0x4F7D5C); Primary = Accent; Yellow = C(0xB98F2E); Orange = C(0xC27440); Warn = C(0xC25C4A);
     }
   }
 
@@ -1124,6 +1062,22 @@ class MainForm : Form {
     }
   }
 
+  // a rendszer feher keretet es nyil-dobozt rajzol a Flat ComboBox-ra: paint utan atfestjuk tema szinre
+  class FlatCombo : ComboBox {
+    protected override void WndProc(ref Message m) {
+      base.WndProc(ref m);
+      if (m.Msg != 0x000F) return;  // WM_PAINT
+      int aw = SystemInformation.VerticalScrollBarWidth;
+      using (var g = Graphics.FromHwnd(Handle)) {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var b = new SolidBrush(CardBg)) g.FillRectangle(b, Width - aw - 4, 1, aw + 3, Height - 2);  // a nyil-doboz + az elotte levo elvalaszto vonal
+        float cx = Width - aw / 2f - 1, cy = Height / 2f, s = aw / 5f;
+        using (var p = new Pen(Muted, 1.6f)) g.DrawLines(p, new[] { new PointF(cx - s, cy - s / 2), new PointF(cx, cy + s / 2), new PointF(cx + s, cy - s / 2) });
+        using (var p = new Pen(Border)) g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+      }
+    }
+  }
+
   class Bar : Control {
     public double Value;
     public Color Fill, Track;
@@ -1147,15 +1101,11 @@ class MainForm : Form {
   ComboBox combo;
   TableLayoutPanel content;
   ToolTip tip = new ToolTip();
-  int bad, lastStats, lastAcm;
+  int bad;
   bool blockAcm = Settings.BlockAcm;
-  Label summary, liveStatus, liveApp, liveFps, liveFt, liveLow, liveCapPct, liveIn, liveLfc, liveOver;
-  Graph graph;
-  List<double> samples = new List<double>();
-  string liveAppName;
+  Label summary;
   List<Nv.Override> nvOverrides;  // ~0.3 mp a beolvasas, ezert csak Frissites / javitas utan ujra
   string nvOvErr;
-  double liveCapFt, liveMinFt, liveLowFt;
   Button undo, fixAll;
   ContextMenuStrip undoMenu = new ContextMenuStrip();
   List<Action> fixes = new List<Action>();  // a piros sorok javitasai a "Mindet javítsd" gombhoz
@@ -1174,8 +1124,8 @@ class MainForm : Form {
     FormClosed += (s, e) => SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
     Load += (s, e) => Reload();
 
-    var timer = new Timer { Interval = 15 };
-    timer.Tick += LiveTick;
+    var timer = new Timer { Interval = 2000 };
+    timer.Tick += AcmTick;
     timer.Start();
     FormClosed += (s, e) => timer.Dispose();
   }
@@ -1195,7 +1145,7 @@ class MainForm : Form {
     var title = L("Perfect Adaptive Sync", Fg, 22f, FontStyle.Bold); title.Margin = Padding.Empty;
     var sub = L("G-SYNC / FreeSync ellenőrzés és egy kattintásos javítás  ·  Blur Busters G-SYNC 101", Muted, 9.5f); sub.Margin = new Padding(S(3), S(2), 0, 0);
     titles.Controls.Add(title); titles.Controls.Add(sub);
-    combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = CardBg, ForeColor = Fg, Width = S(340), Margin = new Padding(S(6), S(8), S(6), S(6)),
+    combo = new FlatCombo { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = CardBg, ForeColor = Fg, Width = S(340), Margin = new Padding(S(6), S(8), S(6), S(6)),
                            DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = S(22) };
     // sajat rajzolas: kulonben a kijelolt elem rendszerszinu (feher / kek) marad sotet temaban is
     combo.DrawItem += (s, e) => {
@@ -1219,7 +1169,7 @@ class MainForm : Form {
     right.Controls.Add(combo); right.Controls.Add(undo); right.Controls.Add(refresh); right.Controls.Add(theme);
     header.Controls.Add(titles, 0, 0); header.Controls.Add(right, 2, 0);
 
-    content = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 4, Margin = Padding.Empty };
+    content = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 3, Margin = Padding.Empty };
     content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
     content.RowStyles.Add(new RowStyle(SizeType.AutoSize)); content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
     content.RowStyles.Add(new RowStyle(SizeType.AutoSize)); content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -1234,7 +1184,6 @@ class MainForm : Form {
 
   void Rebuild() {
     foreach (Control c in Controls.Cast<Control>().ToList()) c.Dispose();
-    liveStatus = null;  // a LiveTick ne irjon a regi cimkekbe
     BuildUi();
     TitleBar();
     Reload();
@@ -1276,7 +1225,7 @@ class MainForm : Form {
   // primary: teli zold (Mindet javítsd), kulonben keretes
   Button Btn(string text, bool primary = false) {
     return new RoundBtn { Text = text, AutoSize = true, Dpi = scale, Font = new Font("Segoe UI", 9.5f, primary ? FontStyle.Bold : FontStyle.Regular),
-                          Fill = primary ? Accent : CardBg, Hover = primary ? Mix(Accent, Fg, 0.15) : Soft, Line = primary ? Color.Empty : Border,
+                          Fill = primary ? Primary : CardBg, Hover = primary ? Mix(Primary, Color.White, 0.12) : Soft, Line = primary ? Color.Empty : Border,
                           ForeColor = primary ? OnAccent : Fg, Padding = new Padding(S(10), S(3), S(10), S(3)), Margin = new Padding(S(6), S(6), 0, S(6)) };
   }
 
@@ -1451,51 +1400,9 @@ class MainForm : Form {
     catch (Exception ex) { MessageBox.Show(this, "Nem sikerült újraindítani: " + ex.Message + "\nIndítsd újra kézzel.", "Hiba", MessageBoxButtons.OK, MessageBoxIcon.Error); }
   }
 
-  // ---------- elo VRR monitor ----------
-  void LiveTick(object s, EventArgs e) {
-    // a Windows bitmelyseg-valtaskor visszakapcsolja az ACM-et -> 2 mp-enkent ellenorizzuk
-    if (blockAcm && Environment.TickCount - lastAcm > 2000) {
-      lastAcm = Environment.TickCount;
-      try { if (Probe.EnforceAcmOff()) Reload(); } catch { }
-    }
-    if (liveStatus == null || liveStatus.IsDisposed) return;
-    var smp = RtssLive.Read();
-    if (smp == null) {
-      if (liveAppName != null) {
-        liveAppName = null; samples.Clear(); graph.Invalidate();
-        foreach (var l in new[] { liveApp, liveFps, liveFt, liveLow, liveCapPct, liveIn, liveLfc, liveOver }) { l.Text = "–"; l.ForeColor = Fg; }
-      }
-      liveStatus.Text = "Nincs aktív játék – indítsd el az RTSS-t és egy játékot";
-      liveStatus.ForeColor = Muted;
-      return;
-    }
-    if (smp.App != liveAppName) { samples.Clear(); liveAppName = smp.App; }
-    if (smp.FrameTimeMs > 0) samples.Add(smp.FrameTimeMs);
-    if (samples.Count > Graph.Capacity) samples.RemoveAt(0);
-    graph.Invalidate();
-
-    int now = Environment.TickCount;
-    if (now - lastStats < 250 || samples.Count == 0) return;
-    lastStats = now;
-    int n = samples.Count;
-    double over = samples.Count(f => f < liveMinFt * 0.98) * 100.0 / n;
-    double lfc = samples.Count(f => f > liveLowFt) * 100.0 / n;
-    double atCap = samples.Count(f => Math.Abs(f - liveCapFt) <= liveCapFt * 0.03) * 100.0 / n;
-    double p99 = samples.OrderBy(f => f).ElementAt(Math.Min(n - 1, (int)(n * 0.99)));
-    liveApp.Text = smp.App;
-    liveFps.Text = smp.Fps.ToString("0.0", Inv);
-    liveFt.Text = F2(smp.FrameTimeMs) + " ms";
-    liveLow.Text = (1000 / p99).ToString("0.0", Inv) + " fps";
-    if (smp.Fps > 1000 / liveMinFt) { over = 100; lfc = 0; }  // az atlag FPS a refresh folott -> a V-SYNC fogja, nem a VRR
-    liveCapPct.Text = atCap.ToString("0", Inv) + " %";
-    liveIn.Text = (100 - over - lfc).ToString("0", Inv) + " %";
-    liveLfc.Text = lfc.ToString("0", Inv) + " %";
-    liveLfc.ForeColor = lfc > 5 ? Yellow : Fg;
-    liveOver.Text = over.ToString("0", Inv) + " %";
-    liveOver.ForeColor = over > 1 ? Warn : Fg;
-    if (over > 1) { liveStatus.Text = "✖ Az FPS a refresh fölé megy → RTSS cap " + F2(1000 / liveCapFt); liveStatus.ForeColor = Warn; }
-    else if (lfc > 5) { liveStatus.Text = "▲ Gyakran a VRR minimum alatt (LFC duplázza a frame-eket)"; liveStatus.ForeColor = Yellow; }
-    else { liveStatus.Text = "✔ VRR tartományban – sima"; liveStatus.ForeColor = Accent; }
+  // a Windows bitmelyseg-valtaskor visszakapcsolja az ACM-et -> 2 mp-enkent ellenorizzuk
+  void AcmTick(object s, EventArgs e) {
+    if (blockAcm) try { if (Probe.EnforceAcmOff()) Reload(); } catch { }
   }
 
   // Hz chipek egy vezerlokent rajzolva: chipenkent egy Label ablakkal tobb szaz gyerekablak lett, attol a talca nem frissitette az ikont
@@ -1549,38 +1456,6 @@ class MainForm : Form {
     }
   }
 
-  class Graph : Panel {
-    public const int Capacity = 400;
-    public List<double> Data;
-    public double CapFt, MinFt, LowFt;
-    public Graph() { DoubleBuffered = true; ResizeRedraw = true; }
-
-    protected override void OnPaint(PaintEventArgs e) {
-      var g = e.Graphics;
-      g.SmoothingMode = SmoothingMode.AntiAlias;
-      g.Clear(BackColor);
-      if (CapFt <= 0 || Data == null) return;
-      double yMax = Math.Max(CapFt * 2.5, Data.Count > 0 ? Data.Max() * 1.15 : 0);
-      Func<double, float> y = v => (float)(Height - 6 - v / yMax * (Height - 12));
-      using (var f = new Font("Segoe UI", 8f)) {
-        Guide(g, f, y(CapFt), Accent, "cap " + (1000 / CapFt).ToString("0.0", Inv) + " fps", false);
-        Guide(g, f, y(MinFt), Yellow, "max Hz", true);
-        if (LowFt < yMax) Guide(g, f, y(LowFt), Warn, "VRR min", false);
-      }
-      if (Data.Count < 2) return;
-      float dx = (float)Width / (Capacity - 1);
-      var pts = Data.Select((v, i) => new PointF(i * dx, y(v))).ToArray();
-      using (var pen = new Pen(Fg, 1.5f)) g.DrawLines(pen, pts);
-      using (var red = new SolidBrush(Warn))
-        for (int i = 0; i < Data.Count; i++)
-          if (Data[i] < MinFt * 0.98 || Data[i] > LowFt) g.FillEllipse(red, pts[i].X - 2, pts[i].Y - 2, 4, 4);
-    }
-
-    void Guide(Graphics g, Font f, float yy, Color c, string text, bool right) {
-      using (var pen = new Pen(Color.FromArgb(140, c)) { DashStyle = DashStyle.Dash }) g.DrawLine(pen, 0, yy, Width, yy);
-      using (var b = new SolidBrush(c)) g.DrawString(text, f, b, right ? Width - g.MeasureString(text, f).Width - 4 : 4, yy - 15);
-    }
-  }
 
   // ---------- fo nezet ----------
   void ShowMon(Mon m) {
@@ -1651,36 +1526,8 @@ class MainForm : Form {
     }
     content.Controls.Add(img, 1, 0);
 
-    // Elo VRR monitor (RTSS shared memory)
     double vrrCap = Math.Floor((hz - hz * hz / 3600) * 100) / 100;
     var ae = m.Active != null && m.Active.Error == null ? m.Active : null;
-    liveCapFt = 1000 / vrrCap;
-    liveMinFt = 1000 / Math.Min(hz, ae != null && ae.MaxV > 0 ? ae.MaxV : hz);
-    liveLowFt = 1000.0 / (ae != null && ae.MinV > 0 ? ae.MinV : 48);
-    var live = Card("Élő VRR monitor  ·  RTSS-en át, játék közben");
-    liveStatus = L("Nincs aktív játék – indítsd el az RTSS-t és egy játékot", Muted, 12f, FontStyle.Bold);
-    liveStatus.Margin = new Padding(0, 0, 0, S(6));
-    Span(live, liveStatus, SizeType.AutoSize);
-    var stats = new TableLayoutPanel { AutoSize = true, ColumnCount = 3, Margin = new Padding(0, 0, S(24), 0), Anchor = AnchorStyles.Left | AnchorStyles.Top };
-    for (int i = 0; i < 3; i++) stats.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-    liveApp = Row(stats, "Játék", "–");
-    liveFps = Row(stats, "FPS (átlag)", "–");
-    liveFt = Row(stats, "Frametime", "–");
-    liveLow = Row(stats, "1% low ≈", "–");
-    liveCapPct = Row(stats, "Cap-en (" + F2(vrrCap) + ")", "–");
-    liveIn = Row(stats, "VRR tartományban", "–");
-    liveLfc = Row(stats, "VRR min alatt (LFC)", "–");
-    liveOver = Row(stats, "Refresh fölött", "–");
-    graph = new Graph { Dock = DockStyle.Fill, MinimumSize = new Size(0, S(240)), BackColor = Soft, Margin = Padding.Empty,
-                        Data = samples, CapFt = liveCapFt, MinFt = liveMinFt, LowFt = liveLowFt };
-    var split = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, Margin = Padding.Empty };
-    split.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-    split.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-    split.Controls.Add(stats, 0, 0); split.Controls.Add(graph, 1, 0);
-    Span(live, split, SizeType.AutoSize);
-    samples.Clear(); liveAppName = null;
-    content.Controls.Add(live, 0, 1);
-    content.SetColumnSpan(live, 2);
 
     // G-SYNC checklist (Blur Busters G-SYNC 101 + EDID + Windows)
     var chk = Card("G-SYNC / FreeSync checklist  ·  Blur Busters");
@@ -1798,7 +1645,7 @@ class MainForm : Form {
           () => Win.DxSet("VRROptimizeEnable"));
     Check(chk, "Ablakos játék optimalizálás", weo == "1" ? true : weo == "0" ? false : (bool?)null, weo == "1" ? "Be" : weo == "0" ? "Ki" : "alapértelmezett",
           () => Win.DxSet("SwapEffectUpgradeEnable"));
-    content.Controls.Add(chk, 0, 2);
+    content.Controls.Add(chk, 0, 1);
 
     // RTSS limitek + jatekonkenti profilok
     var rtss = Card("RTSS limit & játékprofilok");
@@ -1838,7 +1685,7 @@ class MainForm : Form {
       profiles++;
     }
     if (profiles == 0) Check(rtss, "Profilok", true, "nincs saját beállítású játékprofil");
-    content.Controls.Add(rtss, 1, 2);
+    content.Controls.Add(rtss, 1, 1);
 
     // Elerheto modok
     var modes = Card("Elérhető módok (Windows)");
@@ -1859,13 +1706,13 @@ class MainForm : Form {
       var flow = new Chips { Tip = tip, Dpi = scale, Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top, Margin = Padding.Empty };
       foreach (int f in kv.Value) {
         bool cur = curRes && f == m.CurHz, inEdid = edid == null || edid.Has(kv.Key.Width, kv.Key.Height, f);
-        flow.Items.Add(new Chips.Chip { Text = f.ToString(), Bold = cur, Fg = cur ? OnAccent : inEdid ? Fg : Mix(Muted, CardBg, 0.35), Bg = cur ? Accent : inEdid ? ChipBg : DimChip,
+        flow.Items.Add(new Chips.Chip { Text = f.ToString(), Bold = cur, Fg = cur ? OnAccent : inEdid ? Fg : Mix(Muted, CardBg, 0.35), Bg = cur ? Primary : inEdid ? ChipBg : DimChip,
                                         Tip = Res(kv.Key.Width, kv.Key.Height) + " @ " + f + " Hz" + (inEdid ? "  ·  EDID-ben van" : "  ·  nincs az EDID-ben") });
       }
       mg.Controls.Add(rl, 0, r); mg.Controls.Add(flow, 1, r);
     }
     Span(modes, Scroller(mg), SizeType.Percent);
-    content.Controls.Add(modes, 0, 3);
+    content.Controls.Add(modes, 0, 2);
 
     // EDID
     var ec = Card("EDID  ·  ami a monitorban / CRU-ban van");
@@ -1907,7 +1754,7 @@ class MainForm : Form {
     if (m.Over != null) fill(m.Over, "CRU override (registry) – restart64 / reboot után él");
     else fill(m.WinEdid, m.WinEdid == null ? "Nincs EDID a registryben" : "Gyári EDID (nincs CRU override)");
     Span(ec, Scroller(eg), SizeType.Percent);
-    content.Controls.Add(ec, 1, 3);
+    content.Controls.Add(ec, 1, 2);
 
     summaryNum.Text = (total - bad) + " / " + total;
     summaryNum.ForeColor = bad == 0 ? Accent : Fg;

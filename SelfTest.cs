@@ -145,13 +145,6 @@ static class SelfTest {
     var hf2 = cta(new byte[] { (3 << 5) | 10, 0xD8, 0x5D, 0xC4, 1, 0, 0, 0, 0, 0x40 | 48, 44 });
     Assert(hf2.MinV == 48 && hf2.MaxV == 300, "EDID: HDMI VRR 10 bites max (48-300)");
 
-    // elo monitor: eloter > mostani app > legfrissebb; a regen nem frissult app kiesik
-    Func<uint, uint, RtssLive.Sample> smp = (pid, t1) => new RtssLive.Sample { Pid = pid, T1 = t1 };
-    var two = new List<RtssLive.Sample> { smp(1, 5000), smp(2, 5400) };
-    Assert(RtssLive.Pick(two, 0, 0).Pid == 2 && RtssLive.Pick(two, 0, 1).Pid == 1 && RtssLive.Pick(two, 1, 2).Pid == 1, "RTSS live: nem ugral ket app kozott");
-    Assert(RtssLive.Pick(new List<RtssLive.Sample> { smp(1, 1000), smp(2, 5400) }, 1, 1).Pid == 2 && RtssLive.Pick(new List<RtssLive.Sample>(), 1, 1) == null,
-           "RTSS live: megallt app helyett a futo; ures lista -> null");
-
     // serult CTA blokk: a data block offset (200) tulmutat a tombon -> Error, nem kivetel
     var bad = new byte[256];
     BaseEdid().CopyTo(bad, 0);

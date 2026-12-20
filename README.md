@@ -11,14 +11,13 @@ Egyetlen ablakban megmutatja, hogy a G-SYNC / FreeSync beállításod rendben va
 - **FPS cap** kiszámolva: `Hz − Hz²/3600`, és beírja az RTSS-be (az RTSS újraindítása nélkül).
 - **Visszaállítás**: minden, amit a program átírt, visszaállítható az eredeti értékre (a fejlécben, egyenként vagy egyszerre).
 - **EDID nézet**: amit a monitor / a CRU override mond (DTD, CTA, DisplayID, FreeSync és HDMI VRR tartomány).
-- **Élő VRR monitor**: játék közben mutatja, hogy a frametime a VRR tartományban marad-e (RTSS kell hozzá).
 - Játékonkénti RTSS és NVCP profilok, amik felülírják a globális beállítást.
 
 ## Követelmények
 
 - Windows 10 / 11, 64 bit (.NET Framework 4.x, a Windows része)
 - A driver-ellenőrzések és -javítások csak **NVIDIA** kártyával működnek; a többi rész (EDID, timing, Windows beállítások, RTSS) bármivel.
-- [RTSS](https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/) az FPS limithez és az élő monitorhoz (nem kötelező).
+- [RTSS](https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/) az FPS limithez (nem kötelező).
 - A javítások egy részéhez **admin jog** kell (NVIDIA profil, HAGS, RTSS profil) – a program rákérdez, és újraindítja magát adminként.
 
 ## Használat
