@@ -1,47 +1,95 @@
+<div align="center">
+
 # Perfect Adaptive Sync
 
-Windows tool that checks (and fixes with one click) everything a G-SYNC / FreeSync setup needs: exact refresh rate, EDID, NVIDIA driver settings, RTSS frame cap, Windows gaming settings. The UI is in Hungarian.
+**G-SYNC / FreeSync beállítás ellenőrzés és javítás. Egy kattintás.**
 
-Egyetlen ablakban megmutatja, hogy a G-SYNC / FreeSync beállításod rendben van-e, és ami nincs, azt egy gombbal kijavítja.
+[![Release](https://img.shields.io/github/v/release/egonixaimgod/PerfectAdaptiveSync?style=flat-square&label=release)](../../releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/egonixaimgod/PerfectAdaptiveSync/total?style=flat-square)](../../releases)
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=flat-square&logo=windows&logoColor=white)
+![NVIDIA](https://img.shields.io/badge/NVIDIA-NVAPI-76B900?style=flat-square&logo=nvidia&logoColor=white)
+[![License](https://img.shields.io/github/license/egonixaimgod/PerfectAdaptiveSync?style=flat-square)](LICENSE)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img src="docs/screenshot-light.png" alt="Perfect Adaptive Sync" width="900">
+</picture>
+
+</div>
+
+Új driver = minden beállítás elveszik. Ez a program megnézi mind, és ami rossz, kijavítja. Egy gomb: **Mindet javítsd**.
 
 ## Mit csinál
 
-- **Pontos frissítési ráta** a tényleges timingból (pl. 279.9997 Hz), pixel clock, total, CRU kalkulátor.
-- **Checklist** a Blur Busters G-SYNC 101 alapján: G-SYNC, NVCP V-SYNC, Low Latency Mode, power management, RTSS limit, RTSS passive waiting, max Hz, natív felbontás, VRR tartomány, HAGS, Game Mode, Windows VRR. A piros sorok mellett **Javítás** gomb van, felül **Mindet javítsd**, ami utána felajánlja a gép újraindítását (a HAGS csak utána él).
-- **FPS cap** kiszámolva: `Hz − Hz²/3600`, és beírja az RTSS-be (az RTSS újraindítása nélkül).
-- **Visszaállítás**: minden, amit a program átírt, visszaállítható az eredeti értékre (a fejlécben, egyenként vagy egyszerre).
-- **EDID nézet**: amit a monitor / a CRU override mond (DTD, CTA, DisplayID, FreeSync és HDMI VRR tartomány).
-- Játékonkénti RTSS és NVCP profilok, amik felülírják a globális beállítást.
+| Terület | Ellenőrzi és javítja |
+|---|---|
+| **NVIDIA driver** | G-SYNC be · V-SYNC On · Low Latency On · Power: max performance · Preferred refresh: highest |
+| **RTSS** | FPS cap `Hz − Hz²/3600` (globális + játékprofilok) · passive waiting ki |
+| **Kijelző** | Max Hz · natív felbontás · VRR tartomány (EDID) · Windows ACM tiltás |
+| **Windows** | HAGS · Game Mode · Windows VRR · ablakos játék optimalizálás |
+| **Driver extra** | GPU-skálázott felbontások törlése (mint az SRE) · HDCP ki (mint az NVCleanstall) |
+| **CRU** | Felesleges felbontások és adatblokkok törlése · inaktív monitor profilok törlése |
+
+Plusz: pontos Hz a timingból (pl. `279.9997`), CRU pixel clock kalkulátor, EDID nézet, világos / sötét téma.
+
+## Gyors start
+
+1. Letöltés: [`PerfectAdaptiveSync.exe`](../../releases/latest)
+2. Futtatás → **Mindet javítsd** (admin jogot kér, ha kell)
+3. Újraindítás
+
+> [!TIP]
+> Új NVIDIA driver után: ugyanez. 30 másodperc.
 
 ## Követelmények
 
-- Windows 10 / 11, 64 bit (.NET Framework 4.x, a Windows része)
-- A driver-ellenőrzések és -javítások csak **NVIDIA** kártyával működnek; a többi rész (EDID, timing, Windows beállítások, RTSS) bármivel.
-- [RTSS](https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/) az FPS limithez (nem kötelező).
-- A javítások egy részéhez **admin jog** kell (NVIDIA profil, HAGS, RTSS profil) – a program rákérdez, és újraindítja magát adminként.
+- Windows 10 / 11, 64 bit. .NET Framework 4.x (a Windows része, nem kell telepíteni).
+- **NVIDIA** kártya a driver-beállításokhoz. EDID, Windows és RTSS rész bármivel megy.
+- [RTSS](https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/) az FPS limithez. Nem kötelező.
 
-## Használat
+## Biztonság
 
-Töltsd le a `PerfectAdaptiveSync.exe`-t a [Releases](../../releases) oldalról, vagy fordítsd le magad:
+Csak gombnyomásra ír. Minden eredeti érték mentve: **Visszaállítás** gomb a fejlécben, egyenként vagy mind.
 
+> [!WARNING]
+> **HDCP ki** → Netflix / Disney+ / Blu-ray HD-ban nem megy.<br>
+> **CRU tisztítás** a monitor EDID override-ját írja. Fekete kép esetén: Visszaállítás, vagy CRU mappában `reset-all.exe`.
+
+<details>
+<summary><b>Pontosan mit ír át</b></summary>
+
+| Mit | Hol |
+|---|---|
+| NVIDIA globális / játékprofil | NVAPI DRS (amit az NVCP „Manage 3D settings” mutat) |
+| RTSS limit, passive waiting | `RTSS\Profiles\*.cfg` → `Limit`, `PassiveWait` (első íráskor `.pas-backup`) |
+| Frissítési ráta | Windows kijelző mód |
+| HAGS | `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` → `HwSchMode` |
+| Game Mode | `HKCU\Software\Microsoft\GameBar` → `AutoGameModeEnabled` |
+| Windows VRR, ablakos optimalizálás | `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` |
+| Skálázott felbontások | NVIDIA adapter kulcs → `NV_Modes` (eredeti: `NV_Modes.bak`) |
+| HDCP | NVIDIA adapter kulcs → `RMHdcpKeyglobZero` = 1 |
+| CRU override | `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\…\EDID_OVERRIDE` |
+| Undo napló | `HKCU\Software\PerfectAdaptiveSync\Undo` |
+
+CRU után ami marad: natív felbontás max Hz-en és 60 Hz-en, range limits, név, CTA Video capability / Colorimetry / HDR / FreeSync, DisplayID.
+HAGS, skálázott felbontások, HDCP, CRU: újraindítás után él.
+
+</details>
+
+## Build
+
+Nem kell SDK. Windows beépített C# fordító.
+
+```bat
+build.bat        :: PerfectAdaptiveSync.exe
+test.bat         :: önteszt, semmit nem ír a gépre
+verify.bat       :: minden javítás valódi írás + visszaolvasás + visszaállítás (admin)
 ```
-build.bat
-```
 
-Nem kell hozzá SDK, a Windows beépített C# fordítóját használja.
+## Köszönet
 
-## Mit ír át a gépen
-
-Csak akkor ír, ha megnyomsz egy Javítás gombot (vagy bepipálod az „ACM mindig tiltva" jelölőt, ami kikapcsolva tartja a Windows automatikus színkezelését): NVIDIA globális / játékprofil beállítás, RTSS profil `Limit` és `PassiveWait` sora (első íráskor `.pas-backup` másolat készül mellé), a kijelző frissítési rátája, három Windows registry érték (HAGS, Game Mode, DirectX VRR / ablakos optimalizálás), és az NVIDIA adapter driver-kulcsában kettő: `NV_Modes` (GPU-skálázott felbontások törlése, mint az SRE „Delete all”; az eredeti `NV_Modes.bak`-ba is kerül) és `RMHdcpKeyglobZero` = 1 (HDCP ki, mint az NVCleanstall-ban; DRM-es videó HD-ban nem megy vele). Ezek a gép újraindítása után élnek. A CRU (EDID override) tisztítása a monitor `EDID_OVERRIDE` kulcsát írja: csak a natív felbontás marad a max Hz-en és 60 Hz-en, a range limits, a név, a CTA-ból a Video capability / Colorimetry / HDR / FreeSync, és a DisplayID; a nem csatlakoztatott monitorok override-ja törlődik (mint a CRU Delete). Ha valami mégis rosszul sülne el: Visszaállítás, vagy a CRU mappájában a `reset-all.exe`. Az eredeti értékeket a `HKCU\Software\PerfectAdaptiveSync\Undo` kulcs őrzi a visszaállításhoz.
-
-## Tesztek
-
-- `test.bat` – önteszt (EDID parser, RTSS config, registry merge); semmit nem ír a gépre.
-- `rebuild_es_github_push.bat` – önteszt, build, commit + push, és az exe GitHub Release-ként (`build-N`).
-- `verify.bat` – minden javítást ténylegesen lefuttat: rossz értéket ír, javít, független forrásból visszaolvas, majd visszaállítja az eredetit. Adminként futtasd.
+[Blur Busters G-SYNC 101](https://blurbusters.com/gsync/gsync101-input-lag-tests-and-settings/) · [ToastyX CRU / SRE](https://www.monitortests.com/) · [Inter font](https://github.com/rsms/inter) (OFL)
 
 ## Licenc
-
-A felület fontja az [Inter](https://github.com/rsms/inter) (SIL Open Font License, `fonts/Inter-LICENSE.txt`), az exe-be ágyazva.
 
 [MIT](LICENSE)
