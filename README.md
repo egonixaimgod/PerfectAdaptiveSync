@@ -42,4 +42,6 @@ Csak akkor ír, ha megnyomsz egy Javítás gombot (vagy bepipálod az „ACM min
 
 ## Licenc
 
+A felület fontja az [Inter](https://github.com/rsms/inter) (SIL Open Font License, `fonts/Inter-LICENSE.txt`), az exe-be ágyazva.
+
 [MIT](LICENSE)

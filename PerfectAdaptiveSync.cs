@@ -1002,6 +1002,26 @@ class MainForm : Form {
     }
   }
 
+  // Inter (rsms/inter, OFL) az exe-be agyazva (build.bat /resource); ha nincs benne (teszt build), Segoe UI
+  static readonly System.Drawing.Text.PrivateFontCollection fonts = new System.Drawing.Text.PrivateFontCollection();
+  static FontFamily ui;
+  [DllImport("gdi32.dll")] static extern IntPtr AddFontMemResourceEx(IntPtr font, uint size, IntPtr pdv, ref uint count);
+  static void LoadFonts() {
+    foreach (var n in new[] { "Inter-Regular.ttf", "Inter-Bold.ttf" })
+      using (var s = typeof(MainForm).Assembly.GetManifestResourceStream(n)) {
+        if (s == null) return;
+        var b = new byte[s.Length];
+        for (int r = 0; r < b.Length; ) { int k = s.Read(b, r, b.Length - r); if (k <= 0) return; r += k; }
+        IntPtr p = Marshal.AllocCoTaskMem(b.Length);  // a GDI+ kollekcio a program vegeig hasznalja: nem szabaditjuk fel
+        Marshal.Copy(b, 0, p, b.Length);
+        uint cnt = 0;
+        AddFontMemResourceEx(p, (uint)b.Length, IntPtr.Zero, ref cnt);  // GDI (Label / TextRenderer) is lassa
+        fonts.AddMemoryFont(p, b.Length);  // GDI+ Font objektumokhoz
+      }
+    ui = fonts.Families.FirstOrDefault(f => f.Name == "Inter");
+  }
+  static Font UiFont(float size, FontStyle st = FontStyle.Regular) { return ui != null ? new Font(ui, size, st) : new Font("Segoe UI", size, st); }
+
   static GraphicsPath Round(RectangleF r, float rad) {
     var p = new GraphicsPath();
     float d = Math.Max(1, Math.Min(rad * 2, Math.Min(r.Width, r.Height)));
@@ -1113,7 +1133,7 @@ class MainForm : Form {
   public MainForm() {
     using (var g = CreateGraphics()) scale = g.DpiX / 96f;
     Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-    Text = "Perfect Adaptive Sync"; Font = new Font("Segoe UI", 10f);
+    Text = "Perfect Adaptive Sync"; Font = UiFont(10f);
     AutoScaleMode = AutoScaleMode.None; StartPosition = FormStartPosition.CenterScreen;
     var wa = Screen.PrimaryScreen.WorkingArea; ClientSize = new Size(Math.Min(S(1280), wa.Width - 40), Math.Min(S(1100), wa.Height - 80)); MinimumSize = new Size(S(900), S(700));
     Theme(Settings.Dark);
@@ -1219,12 +1239,12 @@ class MainForm : Form {
   static string Res(long w, long h) { return w + "x" + h; }
 
   Label L(string text, Color c, float size = 10f, FontStyle st = FontStyle.Regular) {
-    return new Label { Text = text, ForeColor = c, AutoSize = true, UseMnemonic = false, Font = new Font("Segoe UI", size, st), Anchor = AnchorStyles.Left | AnchorStyles.Top };
+    return new Label { Text = text, ForeColor = c, AutoSize = true, UseMnemonic = false, Font = UiFont(size, st), Anchor = AnchorStyles.Left | AnchorStyles.Top };
   }
 
   // primary: teli zold (Mindet javítsd), kulonben keretes
   Button Btn(string text, bool primary = false) {
-    return new RoundBtn { Text = text, AutoSize = true, Dpi = scale, Font = new Font("Segoe UI", 9.5f, primary ? FontStyle.Bold : FontStyle.Regular),
+    return new RoundBtn { Text = text, AutoSize = true, Dpi = scale, Font = UiFont(9.5f, primary ? FontStyle.Bold : FontStyle.Regular),
                           Fill = primary ? Primary : CardBg, Hover = primary ? Mix(Primary, Color.White, 0.12) : Soft, Line = primary ? Color.Empty : Border,
                           ForeColor = primary ? OnAccent : Fg, Padding = new Padding(S(10), S(3), S(10), S(3)), Margin = new Padding(S(6), S(6), 0, S(6)) };
   }
@@ -1324,7 +1344,7 @@ class MainForm : Form {
     }
     Color c = ok == true ? Accent : ok == false ? Warn : Muted;
     var pill = new Pill { Text = ok == true ? "OK" : ok == false ? "JAVÍTANDÓ" : "INFO", Fill = Mix(CardBg, c, dark ? 0.24 : 0.14), ForeColor = c, Dpi = scale,
-                          Font = new Font("Segoe UI", 7.5f, FontStyle.Bold), Padding = new Padding(S(6), S(1), S(6), S(1)), Margin = new Padding(0, S(1), S(8), 0) };
+                          Font = UiFont(7.5f, FontStyle.Bold), Padding = new Padding(S(6), S(1), S(6), S(1)), Margin = new Padding(0, S(1), S(8), 0) };
     var text = L(detail, ok == null ? Muted : Fg); text.Margin = Padding.Empty;
     // TableLayoutPanel: a hosszu szoveget a cella szelessegere tordeli (FlowLayoutPanel-ben levagodna)
     var val = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty };
@@ -1412,7 +1432,7 @@ class MainForm : Form {
     public ToolTip Tip;
     public float Dpi = 1;
     readonly List<Rectangle> rects = new List<Rectangle>();
-    readonly Font normal = new Font("Segoe UI", 9f), bold = new Font("Segoe UI", 9f, FontStyle.Bold);
+    readonly Font normal = UiFont(9f), bold = UiFont(9f, FontStyle.Bold);
     Chip hover;
     public Chips() { DoubleBuffered = true; ResizeRedraw = true; }
     int P(int px) { return (int)Math.Round(px * Dpi); }
@@ -1768,7 +1788,9 @@ class MainForm : Form {
   [STAThread]
   static void Main() {
     Native.SetProcessDPIAware();
+    LoadFonts();
     Application.EnableVisualStyles();
+    Application.SetCompatibleTextRenderingDefault(false);  // GDI szovegrajzolas: a beagyazott Inter Bold csak igy jelenik meg (GDI+ alatt regularnak latszik)
     Application.Run(new MainForm());
   }
 }
