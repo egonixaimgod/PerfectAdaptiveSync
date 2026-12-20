@@ -99,6 +99,7 @@ public class Timing {
 
 public class Edid {
   public string Name = "", Range = "", Error;
+  public byte[] Raw;
   public int MinV, MaxV;  // range limits (DP Adaptive-Sync / G-Sync Compatible ebbol dolgozik)
   public Timing Preferred;  // base blokk elso DTD-je: ezt hiszi a driver nativnak
   public List<Timing> Timings = new List<Timing>();
@@ -126,15 +127,19 @@ public class Edid {
     AddRange(src + " " + min + "-" + (max > 0 ? max.ToString() : "?") + " Hz");
   }
 
-  void Dtd(byte[] d, int o, string src) {
+  void Dtd(byte[] d, int o, string src) { var t = DtdTiming(d, o, src); if (t != null) Timings.Add(t); }
+
+  // 18 byte-os detailed timing descriptor; null, ha ures
+  public static Timing DtdTiming(byte[] d, int o, string src) {
     int khz = (d[o] | d[o + 1] << 8) * 10;
     int ha = d[o + 2] | ((d[o + 4] & 0xF0) << 4), hb = d[o + 3] | ((d[o + 4] & 0x0F) << 8);
     int va = d[o + 5] | ((d[o + 7] & 0xF0) << 4), vb = d[o + 6] | ((d[o + 7] & 0x0F) << 8);
-    if (ha + hb == 0 || va + vb == 0) return;
+    if (ha + hb == 0 || va + vb == 0) return null;
     bool il = (d[o + 17] & 0x80) != 0;
     int vt = va + vb;
     // interlaced: a DTD egy field-et ir le (1080i = 540 aktiv sor, 562.5 total)
-    Add(src, ha, il ? va * 2 : va, khz * 1000.0 / ((ha + hb) * (il ? vt + 0.5 : vt)), khz / 1000.0, ha + hb, il ? vt * 2 + 1 : vt, il);
+    return new Timing { Src = src, W = ha, H = il ? va * 2 : va, Hz = khz * 1000.0 / ((ha + hb) * (il ? vt + 0.5 : vt)), ClockMHz = khz / 1000.0,
+                        HTotal = ha + hb, VTotal = il ? vt * 2 + 1 : vt, Interlaced = il };
   }
 
   // DisplayID Type I (10 kHz egyseg) / Type VII (1 kHz egyseg), 20 byte-os leiro, minden mezo "ertek-1"
@@ -152,7 +157,7 @@ public class Edid {
   }
 
   static Edid ParseRaw(byte[] d) {
-    var e = new Edid();
+    var e = new Edid { Raw = d };
     if (d == null || d.Length < 128 || d[0] != 0 || d[1] != 0xFF || d[7] != 0) { e.Error = "Nincs / ervenytelen EDID"; return e; }
 
     int est = (d[35] << 8) | d[36];
@@ -234,8 +239,158 @@ public class Edid {
   }
 }
 
+// CRU (ToastyX) override: HKLM\...\Enum\DISPLAY\<id>\<peldany>\Device Parameters\EDID_OVERRIDE, 128 byte-os blokkok "0", "1", ...
+// Tisztitas utan marad: a nativ felbontas a max Hz-en es 60 Hz-en, a base preferalt DTD-je, range limits, nev, a CTA-bol
+// VCDB / Colorimetry / HDR static / FreeSync (+ HDMI VSDB-k, kulonben HDMI-n DVI modba esik), a DisplayID blokk valtozatlanul.
+public static class Cru {
+  const string EnumDisplay = @"SYSTEM\CurrentControlSet\Enum\DISPLAY";
+
+  static string Res(Timing t) { return t.W + "x" + t.H + "@" + Math.Round(t.Hz); }
+  static void Sum(byte[] b, int o) { int s = 0; for (int i = 0; i < 127; i++) s += b[o + i]; b[o + 127] = (byte)((256 - s % 256) % 256); }
+  static bool Oui(byte[] d, int i, int a, int b, int c) { return d[i] == a && d[i + 1] == b && d[i + 2] == c; }
+
+  static string CtaName(int tag, int ext) {
+    switch (tag) {
+      case 1: return "CTA Audio"; case 2: return "CTA Video (CE felbontások)"; case 3: return "CTA Vendor"; case 4: return "CTA Speaker"; case 5: return "CTA VESA DTC";
+      case 7: return ext == 1 ? "CTA Dolby Vision / VSVDB" : ext == 7 ? "CTA HDR dynamic" : ext == 14 ? "CTA YCbCr 4:2:0 video" : ext == 15 ? "CTA YCbCr 4:2:0 capability" : "CTA ext " + ext;
+      default: return "CTA tag " + tag;
+    }
+  }
+
+  // null: nincs mit torolni; kulonben az uj EDID, a "what"-ban hogy mi kerult ki
+  public static byte[] Clean(byte[] d, out string what) {
+    what = "";
+    var e = Edid.Parse(d);
+    if (e.Error != null || d.Length % 128 != 0) return null;
+    var exact = e.Timings.Where(t => t.Exact && !t.Interlaced).ToList();
+    if (exact.Count == 0) return null;
+    var nat = exact.OrderByDescending(t => t.W * t.H).First();
+    double maxHz = exact.Where(t => t.W == nat.W && t.H == nat.H).Max(t => t.Hz);
+    Func<Timing, bool> keep = t => t != null && !t.Interlaced && t.W == nat.W && t.H == nat.H && (Math.Abs(t.Hz - maxHz) < 0.5 || Math.Abs(t.Hz - 60) < 1);
+
+    var r = (byte[])d.Clone();
+    var gone = new List<string>();
+    // base: established (+ gyartoi) es standard timingok ki
+    for (int i = 0; i < 24; i++) if ((d[35 + i / 8] & (0x80 >> (i % 8))) != 0) gone.Add("Established");
+    r[35] = r[36] = r[37] = 0;
+    for (int i = 38; i < 54; i += 2) {
+      if (!(d[i] == 1 && d[i + 1] == 1) && d[i] != 0) gone.Add("Standard");
+      r[i] = r[i + 1] = 1;
+    }
+    // base leirok: elol a megtartott DTD-k, utana a nem-felbontas leirok, a maradek ures (dummy) leiro
+    var dtds = new List<byte[]>(); var other = new List<byte[]>();
+    for (int o = 54; o <= 108; o += 18) {
+      var blk = d.Skip(o).Take(18).ToArray();
+      if (d[o] != 0 || d[o + 1] != 0) {
+        var t = Edid.DtdTiming(d, o, "");
+        if (o == 54 || keep(t)) dtds.Add(blk); else gone.Add(t == null ? "DTD" : "DTD " + Res(t));
+      }
+      else if (d[o + 3] == 0xF7) gone.Add("Established III");
+      else if (d[o + 3] == 0xF8) gone.Add("CVT 3-byte");
+      else if (d[o + 3] == 0xFA) gone.Add("Standard (leíró)");
+      else other.Add(blk);
+    }
+    var desc = dtds.Concat(other).ToList();
+    for (int i = 0; i < 4; i++) {
+      var blk = i < desc.Count ? desc[i] : new byte[] { 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+      blk.CopyTo(r, 54 + i * 18);
+    }
+    Sum(r, 0);
+
+    for (int k = 1; k <= d[126] && 128 * k + 128 <= d.Length; k++) {
+      int b = 128 * k, dOff = d[b + 2];
+      if (d[b] != 0x02 || dOff < 4) continue;  // csak CTA-861; dOff 0 = ures blokk
+      var data = new List<byte>(); var keptDtd = new List<byte>();
+      for (int i = b + 4; i < b + dOff; ) {
+        int tag = d[i] >> 5, len = d[i] & 31;
+        bool k1 = (tag == 7 && len >= 1 && (d[i + 1] == 0 || d[i + 1] == 5 || d[i + 1] == 6 || d[i + 1] == 0x79))
+               || (tag == 3 && len >= 3 && (Oui(d, i + 1, 0x1A, 0, 0) || Oui(d, i + 1, 0x03, 0x0C, 0) || Oui(d, i + 1, 0xD8, 0x5D, 0xC4)));
+        if (k1) data.AddRange(d.Skip(i).Take(len + 1)); else gone.Add(CtaName(tag, len >= 1 ? d[i + 1] : -1));
+        i += len + 1;
+      }
+      for (int o = b + dOff; o + 18 <= b + 127 && (d[o] != 0 || d[o + 1] != 0); o += 18) {
+        var t = Edid.DtdTiming(d, o, "");
+        if (keep(t)) keptDtd.AddRange(d.Skip(o).Take(18)); else gone.Add(t == null ? "CTA DTD" : "CTA DTD " + Res(t));
+      }
+      var nb = new byte[128];
+      nb[0] = 2; nb[1] = d[b + 1]; nb[2] = (byte)(4 + data.Count); nb[3] = d[b + 3];
+      data.Concat(keptDtd).ToArray().CopyTo(nb, 4);
+      Sum(nb, 0);
+      nb.CopyTo(r, b);
+    }
+
+    if (gone.Count == 0) return null;
+    // biztonsag: a nativ max Hz-es es a preferalt timing nem veszhet el (kulonben fekete kep)
+    var ne = Edid.Parse(r);
+    if (ne.Error != null || !ne.Timings.Any(t => t.W == nat.W && t.H == nat.H && Math.Abs(t.Hz - maxHz) < 0.5)
+        || (e.Preferred != null && (ne.Preferred == null || Res(ne.Preferred) != Res(e.Preferred))))
+      throw new Exception("A tisztított EDID elvesztené a natív timingot – nem írom be.");
+    what = string.Join(", ", gone.GroupBy(x => x).Select(g => g.Count() > 1 ? g.Key + " ×" + g.Count() : g.Key));
+    return r;
+  }
+
+  // a nem aktiv monitorok kiszuresehez: minden monitor peldany, aminek van override-ja (Device Parameters kulcs, HKLM-hez kepest)
+  public static List<string> Overrides() {
+    var r = new List<string>();
+    using (var en = Registry.LocalMachine.OpenSubKey(EnumDisplay))
+      if (en != null)
+        foreach (var id in en.GetSubKeyNames())
+          try {
+            using (var ik = en.OpenSubKey(id))
+              foreach (var inst in ik.GetSubKeyNames()) {
+                string dp = EnumDisplay + "\\" + id + "\\" + inst + @"\Device Parameters";
+                using (var o = Registry.LocalMachine.OpenSubKey(dp + @"\EDID_OVERRIDE")) if (o != null) r.Add(dp);
+              }
+          } catch (System.Security.SecurityException) { }
+    return r;
+  }
+
+  // az egesz EDID_OVERRIDE kulcs szovegben (Undo-hoz): nev:tipus:hex;...  "" = nem volt override
+  static string Dump(string dp) {
+    using (var o = Registry.LocalMachine.OpenSubKey(dp + @"\EDID_OVERRIDE")) {
+      if (o == null) return "";
+      return string.Join(";", o.GetValueNames().Select(n => {
+        object v = o.GetValue(n); var kind = o.GetValueKind(n);
+        byte[] b = v is byte[] ? (byte[])v : v is int ? BitConverter.GetBytes((int)v) : Encoding.Unicode.GetBytes(v.ToString());
+        return n + ":" + (int)kind + ":" + BitConverter.ToString(b).Replace("-", "");
+      }));
+    }
+  }
+
+  public static void Write(string dp, byte[] edid) {
+    string orig = Dump(dp);
+    using (var o = Registry.LocalMachine.CreateSubKey(dp + @"\EDID_OVERRIDE")) {
+      int n = edid.Length / 128;
+      for (int i = 0; i < n; i++) o.SetValue(i.ToString(), edid.Skip(i * 128).Take(128).ToArray(), RegistryValueKind.Binary);
+      for (int i = n; o.GetValue(i.ToString()) != null; i++) o.DeleteValue(i.ToString());
+      if (o.GetValue("CRU_Extensions") != null) o.SetValue("CRU_Extensions", new[] { (byte)(n - 1) }, RegistryValueKind.Binary);  // a CRU ebbol tudja a blokkszamot
+    }
+    Undo.Save("edid|" + dp, orig);
+  }
+
+  // mint a CRU "Delete": a monitor override-ja torlodik
+  public static void Delete(string dp) {
+    string orig = Dump(dp);
+    Registry.LocalMachine.DeleteSubKeyTree(dp + @"\EDID_OVERRIDE", false);
+    Undo.Save("edid|" + dp, orig);
+  }
+
+  public static void Restore(string dp, string orig) {
+    Registry.LocalMachine.DeleteSubKeyTree(dp + @"\EDID_OVERRIDE", false);
+    if (orig == "") return;
+    using (var o = Registry.LocalMachine.CreateSubKey(dp + @"\EDID_OVERRIDE"))
+      foreach (var item in orig.Split(';')) {
+        var p = item.Split(':');
+        var b = Enumerable.Range(0, p[2].Length / 2).Select(i => Convert.ToByte(p[2].Substring(i * 2, 2), 16)).ToArray();
+        var kind = (RegistryValueKind)int.Parse(p[1]);
+        o.SetValue(p[0], kind == RegistryValueKind.DWord ? (object)BitConverter.ToInt32(b, 0) : kind == RegistryValueKind.String ? (object)Encoding.Unicode.GetString(b) : b, kind);
+      }
+  }
+}
+
 public class Mon {
   public string Name, Gdi, Output;
+  public string EdidKey;  // HKLM\SYSTEM\...\Enum\DISPLAY\<id>\<peldany>\Device Parameters (HKLM nelkul)
   public uint RrNum, RrDen, Scaling, ScanOrder, Rotation, ActiveW, ActiveH, TotalW, TotalH;
   public ulong PixelRate;
   public double HFreq;
@@ -276,8 +431,10 @@ public static class Probe {
   static void ReadEdid(string devPath, Mon m) {
     var parts = (devPath ?? "").Replace(@"\\?\", "").Split('#');
     if (parts.Length < 3) return;
-    using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + parts[0] + "\\" + parts[1] + "\\" + parts[2] + @"\Device Parameters")) {
+    string dp = @"SYSTEM\CurrentControlSet\Enum\" + parts[0] + "\\" + parts[1] + "\\" + parts[2] + @"\Device Parameters";
+    using (var k = Registry.LocalMachine.OpenSubKey(dp)) {
       if (k == null) return;
+      m.EdidKey = dp;
       var real = k.GetValue("EDID") as byte[];
       if (real != null) m.WinEdid = Edid.Parse(real);
       using (var o = k.OpenSubKey("EDID_OVERRIDE")) {
@@ -305,7 +462,7 @@ public static class Probe {
     throw new Exception("Nincs ilyen mód: " + w + "x" + h + " @ " + hz);
   }
 
-  static Native.PATH[] Paths(out Native.MODE[] modes) {
+  public static Native.PATH[] Paths(out Native.MODE[] modes) {
     uint np, nm;
     int r = Native.GetDisplayConfigBufferSizes(2, out np, out nm);  // 2 = QDC_ONLY_ACTIVE_PATHS
     if (r != 0) throw new Exception("GetDisplayConfigBufferSizes hiba: " + r);
@@ -768,6 +925,15 @@ public static class Settings {
     get { return (Registry.GetValue(Key, "BlockAcm", null) as int? ?? 0) == 1; }
     set { Registry.SetValue(Key, "BlockAcm", value ? 1 : 0, RegistryValueKind.DWord); }
   }
+  // sotet tema; amig nincs elmentve, a Windows alkalmazas-temajat koveti
+  public static bool Dark {
+    get {
+      var v = Registry.GetValue(Key, "Dark", null) as int?;
+      if (v != null) return v == 1;
+      return (Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) as int? ?? 1) == 0;
+    }
+    set { Registry.SetValue(Key, "Dark", value ? 1 : 0, RegistryValueKind.DWord); }
+  }
 }
 
 // A javitasok elotti eredeti ertekek: HKCU\Software\PerfectAdaptiveSync\Undo; nev = "fajta|mit", ertek = az eredeti ("" = nem volt beallitva)
@@ -796,6 +962,7 @@ public static class Undo {
     else if (a[0] == "rtss") Rtss.SetLimit(a[1], double.Parse(v, CultureInfo.InvariantCulture));
     else if (a[0] == "rtsskey") Rtss.SetKey(a[2], a[1], v);
     else if (a[0] == "mode") { var m = v.Split('|'); Probe.SetMode(a[1], int.Parse(m[0]), int.Parse(m[1]), int.Parse(m[2])); }
+    else if (a[0] == "edid") Cru.Restore(a[1], v);
     using (var k = Registry.CurrentUser.OpenSubKey(Key, true)) k.DeleteValue(what, false);
   }
 }
@@ -807,14 +974,17 @@ public static class Win {
   const string Dx = @"HKEY_CURRENT_USER\Software\Microsoft\DirectX\UserGpuPreferences";
 
   public static int? Hags() { return Registry.GetValue(Gfx, "HwSchMode", null) as int?; }
-  // val: int (DWORD) vagy string
+  // val: int (DWORD), string vagy string[] (MULTI_SZ)
   public static void Set(string key, string name, object val) {
     object orig = Registry.GetValue(key, name, null);
     Registry.SetValue(key, name, val);
-    Undo.Save("reg|" + key + "|" + name, orig == null ? "" : (orig is int ? "d:" : "s:") + orig);
+    Undo.Save("reg|" + key + "|" + name, orig == null ? "" : orig is int ? "d:" + orig : orig is string[] ? "m:" + string.Join("\n", (string[])orig) : "s:" + orig);
   }
   public static void Restore(string key, string name, string orig) {
-    if (orig != "") { Registry.SetValue(key, name, orig.StartsWith("d:") ? (object)int.Parse(orig.Substring(2)) : orig.Substring(2)); return; }
+    if (orig != "") {
+      Registry.SetValue(key, name, orig.StartsWith("d:") ? (object)int.Parse(orig.Substring(2)) : orig.StartsWith("m:") ? (object)orig.Substring(2).Split('\n') : orig.Substring(2));
+      return;
+    }
     var root = key.StartsWith("HKEY_LOCAL_MACHINE") ? Registry.LocalMachine : Registry.CurrentUser;
     using (var k = root.OpenSubKey(key.Substring(key.IndexOf('\\') + 1), true)) if (k != null) k.DeleteValue(name, false);
   }
@@ -837,15 +1007,143 @@ public static class Win {
   public static void DxSet(string key) {
     Set(Dx, "DirectXUserGlobalSettings", DxMerge(Registry.GetValue(Dx, "DirectXUserGlobalSettings", null) as string, key, "1"));
   }
+
+  // NVIDIA adapterek driver kulcsa: itt tarolja a driver az NV_Modes-t es a HDCP kapcsolot (driver telepites ujrairja)
+  const string DisplayClass = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+  public static List<string> NvAdapters() {
+    var r = new List<string>();
+    using (var c = Registry.LocalMachine.OpenSubKey(DisplayClass))
+      if (c != null)
+        foreach (var n in c.GetSubKeyNames())
+          try { using (var k = c.OpenSubKey(n)) if (k != null && k.GetValue("ProviderName") as string == "NVIDIA") r.Add(@"HKEY_LOCAL_MACHINE\" + DisplayClass + "\\" + n); }
+          catch (System.Security.SecurityException) { }  // pl. a "Properties" alkulcs
+    return r;
+  }
+
+  // SRE (ToastyX) "Delete all": egyetlen lehetetlen mod marad -> a driver nem ad hozza GPU-skalazott felbontasokat
+  public const string NoScaled = "{*}SHV 99999x99999=1";
+  static bool IsNoScaled(string[] v) { return v != null && v.Length == 1 && v[0] == NoScaled; }
+  // null: nincs NVIDIA adapter
+  public static bool? ScaledRemoved() {
+    var a = NvAdapters();
+    return a.Count == 0 ? (bool?)null : a.All(k => IsNoScaled(Registry.GetValue(k, "NV_Modes", null) as string[]));
+  }
+  public static void RemoveScaled() {
+    foreach (var k in NvAdapters()) {
+      var orig = Registry.GetValue(k, "NV_Modes", null) as string[];
+      if (IsNoScaled(orig)) continue;
+      if (orig != null && Registry.GetValue(k, "NV_Modes.bak", null) == null) Registry.SetValue(k, "NV_Modes.bak", orig);  // mint az SRE: a "Default" gombja ebbol allit vissza
+      Set(k, "NV_Modes", new[] { NoScaled });
+    }
+  }
+
+  // NVCleanstall "Disable HDCP": RMHdcpKeyglobZero = 1
+  public static bool? HdcpOff() {
+    var a = NvAdapters();
+    return a.Count == 0 ? (bool?)null : a.All(k => Registry.GetValue(k, "RMHdcpKeyglobZero", null) as int? == 1);
+  }
+  public static void DisableHdcp() { foreach (var k in NvAdapters()) Set(k, "RMHdcpKeyglobZero", 1); }
 }
 
 class MainForm : Form {
   static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
-  static readonly Color Bg = Color.FromArgb(18, 18, 22), CardBg = Color.FromArgb(28, 28, 35), ChipBg = Color.FromArgb(44, 44, 56),
-    DimChip = Color.FromArgb(33, 33, 41), Fg = Color.FromArgb(232, 232, 238), Muted = Color.FromArgb(139, 139, 153),
-    Accent = Color.FromArgb(74, 222, 128), Yellow = Color.FromArgb(250, 204, 21), Orange = Color.FromArgb(251, 146, 60), Warn = Color.FromArgb(248, 113, 113);
+
+  // ---------- tema: vilagos / sotet, meleg "editorial" szinek ----------
+  static bool dark;
+  static Color Bg, CardBg, Border, Soft, ChipBg, DimChip, Fg, Muted, Accent, Yellow, Orange, Warn, OnAccent = Color.White;
+  static Color C(int rgb) { return Color.FromArgb(rgb >> 16, (rgb >> 8) & 255, rgb & 255); }
+  static Color Mix(Color a, Color b, double t) { return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t)); }
+  static void Theme(bool d) {
+    dark = d;
+    if (d) {
+      Bg = C(0x161614); CardBg = C(0x1F1F1C); Border = C(0x302F2B); Soft = C(0x282824); ChipBg = C(0x2D2C28); DimChip = C(0x222220);
+      Fg = C(0xECEBE6); Muted = C(0x9C9A91); Accent = C(0x7DB58C); Yellow = C(0xDDB55E); Orange = C(0xE29B6A); Warn = C(0xE2826F); OnAccent = C(0x14140F);
+    } else {
+      Bg = C(0xF7F6F2); CardBg = C(0xFFFFFF); Border = C(0xE6E4DE); Soft = C(0xF2F1EC); ChipBg = C(0xEFEEE9); DimChip = C(0xF8F7F4);
+      Fg = C(0x2A2A27); Muted = C(0x8A877F); Accent = C(0x4F7D5C); Yellow = C(0xB98F2E); Orange = C(0xC27440); Warn = C(0xC25C4A); OnAccent = Color.White;
+    }
+  }
+
+  static GraphicsPath Round(RectangleF r, float rad) {
+    var p = new GraphicsPath();
+    float d = Math.Max(1, Math.Min(rad * 2, Math.Min(r.Width, r.Height)));
+    p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+    p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+    p.CloseFigure();
+    return p;
+  }
+
+  // lekerekitett, vekony keretes kartya; a gyerekek a BackColor-t (CardBg) oroklik
+  class CardBox : TableLayoutPanel {
+    public float Dpi = 1;
+    public CardBox() { DoubleBuffered = true; ResizeRedraw = true; }
+    protected override void OnPaintBackground(PaintEventArgs e) {
+      var g = e.Graphics;
+      g.Clear(Parent != null ? Parent.BackColor : Bg);
+      g.SmoothingMode = SmoothingMode.AntiAlias;
+      using (var p = Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 12 * Dpi)) {
+        using (var b = new SolidBrush(BackColor)) g.FillPath(b, p);
+        using (var pen = new Pen(Border)) g.DrawPath(pen, p);
+      }
+    }
+  }
+
+  class RoundBtn : Button {
+    public Color Fill, Hover, Line = Color.Empty;
+    public float Dpi = 1;
+    bool over;
+    public RoundBtn() {
+      SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+      FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0; Cursor = Cursors.Hand;
+    }
+    protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { over = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnPaint(PaintEventArgs e) {
+      var g = e.Graphics;
+      g.Clear(Parent != null ? Parent.BackColor : BackColor);
+      g.SmoothingMode = SmoothingMode.AntiAlias;
+      using (var p = Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 8 * Dpi)) {
+        using (var b = new SolidBrush(over ? Hover : Fill)) g.FillPath(b, p);
+        if (Line != Color.Empty) using (var pen = new Pen(Line)) g.DrawPath(pen, p);
+      }
+      TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+    }
+  }
+
+  // kis szines cimke (OK / JAVÍTANDÓ / INFO)
+  class Pill : Label {
+    public Color Fill;
+    public float Dpi = 1;
+    public Pill() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true); AutoSize = true; }
+    protected override void OnPaint(PaintEventArgs e) {
+      var g = e.Graphics;
+      g.Clear(Parent != null ? Parent.BackColor : BackColor);
+      g.SmoothingMode = SmoothingMode.AntiAlias;
+      using (var p = Round(new RectangleF(0, 0, Width - 1, Height - 1), 5 * Dpi)) using (var b = new SolidBrush(Fill)) g.FillPath(b, p);
+      TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+    }
+  }
+
+  class Bar : Control {
+    public double Value;
+    public Color Fill, Track;
+    public Bar() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); }
+    protected override void OnPaint(PaintEventArgs e) {
+      var g = e.Graphics;
+      g.Clear(Parent != null ? Parent.BackColor : BackColor);
+      g.SmoothingMode = SmoothingMode.AntiAlias;
+      float h = Height - 1, r = h / 2;
+      using (var p = Round(new RectangleF(0, 0, Width - 1, h), r)) using (var b = new SolidBrush(Track)) g.FillPath(b, p);
+      float w = (float)(Math.Max(0, Math.Min(1, Value)) * (Width - 1));
+      if (w >= h) using (var p = Round(new RectangleF(0, 0, w, h), r)) using (var b = new SolidBrush(Fill)) g.FillPath(b, p);
+    }
+  }
 
   float scale = 1;
+  string selGdi;  // a kivalasztott monitor (tema valtas / frissites utan is ez marad)
+  int total;  // ertekelt checklist sorok
+  Label summaryNum;
+  Bar summaryBar;
   ComboBox combo;
   TableLayoutPanel content;
   ToolTip tip = new ToolTip();
@@ -865,42 +1163,11 @@ class MainForm : Form {
   public MainForm() {
     using (var g = CreateGraphics()) scale = g.DpiX / 96f;
     Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-    Text = "Perfect Adaptive Sync"; BackColor = Bg; ForeColor = Fg; Font = new Font("Segoe UI", 10f);
+    Text = "Perfect Adaptive Sync"; Font = new Font("Segoe UI", 10f);
     AutoScaleMode = AutoScaleMode.None; StartPosition = FormStartPosition.CenterScreen;
-    var wa = Screen.PrimaryScreen.WorkingArea; ClientSize = new Size(Math.Min(S(1250), wa.Width - 40), Math.Min(S(1100), wa.Height - 80)); MinimumSize = new Size(S(900), S(700));
-
-    var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(S(12)), ColumnCount = 1, RowCount = 2 };
-    root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-
-    var header = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, Margin = new Padding(S(6), 0, S(6), S(6)) };
-    header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-    header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-    header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-    var title = L("Perfect Adaptive Sync", Fg, 18f, FontStyle.Bold); title.Anchor = AnchorStyles.Left;
-    combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = ChipBg, ForeColor = Fg, Width = S(340), Margin = new Padding(S(6)) };
-    combo.SelectedIndexChanged += (s, e) => { if (combo.SelectedItem != null) ShowMon((Mon)combo.SelectedItem); };
-    var refresh = Btn("Frissítés"); refresh.Click += (s, e) => { nvOverrides = null; Reload(); };
-    var right = new FlowLayoutPanel { AutoSize = true, Anchor = AnchorStyles.Right, WrapContents = false, Margin = Padding.Empty };
-    undo = Btn("Visszaállítás"); undo.Visible = false;
-    undo.Click += (s, e) => {
-      undoMenu.Items.Clear();
-      var all = Undo.All().Keys.ToList();
-      foreach (var w in all) { var ww = w; undoMenu.Items.Add(UndoLabel(w), null, (a, b) => RunFix(() => Undo.Restore(ww))); }
-      if (all.Count > 1) undoMenu.Items.Add("Mindet vissza", null, (a, b) => RunFix(() => RunAll(all.Select(w => (Action)(() => Undo.Restore(w))))));
-      undoMenu.Show(undo, new Point(0, undo.Height));
-    };
-    right.Controls.Add(combo); right.Controls.Add(undo); right.Controls.Add(refresh);
-    header.Controls.Add(title, 0, 0); header.Controls.Add(right, 2, 0);
-
-    content = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 4, Margin = Padding.Empty };
-    content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-    content.RowStyles.Add(new RowStyle(SizeType.AutoSize)); content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-    content.RowStyles.Add(new RowStyle(SizeType.AutoSize)); content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
-    var page = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
-    page.Controls.Add(content);
-    root.Controls.Add(header, 0, 0); root.Controls.Add(page, 0, 1);
-    Controls.Add(root);
+    var wa = Screen.PrimaryScreen.WorkingArea; ClientSize = new Size(Math.Min(S(1280), wa.Width - 40), Math.Min(S(1100), wa.Height - 80)); MinimumSize = new Size(S(900), S(700));
+    Theme(Settings.Dark);
+    BuildUi();
 
     // CRU restart64 / modvaltas utan magatol frissul
     SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
@@ -913,10 +1180,73 @@ class MainForm : Form {
     FormClosed += (s, e) => timer.Dispose();
   }
 
+  // a fejlec + a tartalom helye; tema valtaskor ujraepul
+  void BuildUi() {
+    SuspendLayout();
+    BackColor = Bg; ForeColor = Fg;
+    var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(S(22), S(18), S(22), S(10)), ColumnCount = 1, RowCount = 2 };
+    root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+    var header = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, Margin = new Padding(S(8), 0, S(8), S(12)) };
+    header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+    header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+    header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+    var titles = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty, Anchor = AnchorStyles.Left };
+    var title = L("Perfect Adaptive Sync", Fg, 22f, FontStyle.Bold); title.Margin = Padding.Empty;
+    var sub = L("G-SYNC / FreeSync ellenőrzés és egy kattintásos javítás  ·  Blur Busters G-SYNC 101", Muted, 9.5f); sub.Margin = new Padding(S(3), S(2), 0, 0);
+    titles.Controls.Add(title); titles.Controls.Add(sub);
+    combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = CardBg, ForeColor = Fg, Width = S(340), Margin = new Padding(S(6), S(8), S(6), S(6)),
+                           DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = S(22) };
+    // sajat rajzolas: kulonben a kijelolt elem rendszerszinu (feher / kek) marad sotet temaban is
+    combo.DrawItem += (s, e) => {
+      bool sel = (e.State & DrawItemState.Selected) != 0 && (e.State & DrawItemState.ComboBoxEdit) == 0;
+      using (var b = new SolidBrush(sel ? Soft : CardBg)) e.Graphics.FillRectangle(b, e.Bounds);
+      if (e.Index >= 0) TextRenderer.DrawText(e.Graphics, combo.Items[e.Index].ToString(), combo.Font, e.Bounds, Fg, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+    };
+    combo.SelectedIndexChanged += (s, e) => { var mm = combo.SelectedItem as Mon; if (mm != null) { selGdi = mm.Gdi; ShowMon(mm); } };
+    var refresh = Btn("Frissítés"); refresh.Click += (s, e) => { nvOverrides = null; Reload(); };
+    var theme = Btn(dark ? "Világos téma" : "Sötét téma");
+    theme.Click += (s, e) => { Settings.Dark = !dark; Theme(!dark); BeginInvoke((Action)Rebuild); };
+    var right = new FlowLayoutPanel { AutoSize = true, Anchor = AnchorStyles.Right, WrapContents = false, Margin = Padding.Empty };
+    undo = Btn("Visszaállítás"); undo.Visible = false;
+    undo.Click += (s, e) => {
+      undoMenu.Items.Clear();
+      var all = Undo.All().Keys.ToList();
+      foreach (var w in all) { var ww = w; undoMenu.Items.Add(UndoLabel(w), null, (a, b) => RunFix(() => Undo.Restore(ww))); }
+      if (all.Count > 1) undoMenu.Items.Add("Mindet vissza", null, (a, b) => RunFix(() => RunAll(all.Select(w => (Action)(() => Undo.Restore(w))))));
+      undoMenu.Show(undo, new Point(0, undo.Height));
+    };
+    right.Controls.Add(combo); right.Controls.Add(undo); right.Controls.Add(refresh); right.Controls.Add(theme);
+    header.Controls.Add(titles, 0, 0); header.Controls.Add(right, 2, 0);
+
+    content = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 4, Margin = Padding.Empty };
+    content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+    content.RowStyles.Add(new RowStyle(SizeType.AutoSize)); content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+    content.RowStyles.Add(new RowStyle(SizeType.AutoSize)); content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+    var page = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
+    page.HandleCreated += (s, e) => SetWindowTheme(page.Handle, dark ? "DarkMode_Explorer" : "Explorer", null);  // sotet gorgetosav
+    page.Controls.Add(content);
+    root.Controls.Add(header, 0, 0); root.Controls.Add(page, 0, 1);
+    Controls.Add(root);
+    ResumeLayout();
+  }
+
+  void Rebuild() {
+    foreach (Control c in Controls.Cast<Control>().ToList()) c.Dispose();
+    liveStatus = null;  // a LiveTick ne irjon a regi cimkekbe
+    BuildUi();
+    TitleBar();
+    Reload();
+  }
+
+  [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr hwnd, string app, string idList);
+
+  void TitleBar() { int on = dark ? 1 : 0; Native.DwmSetWindowAttribute(Handle, 20, ref on, 4); }  // sotet / vilagos cimsor
+
   protected override void OnHandleCreated(EventArgs e) {
     base.OnHandleCreated(e);
-    int on = 1;
-    Native.DwmSetWindowAttribute(Handle, 20, ref on, 4);  // sotet cimsor
+    TitleBar();
   }
 
   void OnDisplayChanged(object s, EventArgs e) { if (IsHandleCreated) BeginInvoke((Action)Reload); }
@@ -928,10 +1258,9 @@ class MainForm : Form {
     List<Mon> mons;
     try { mons = Probe.All(); }
     catch (Exception ex) { MessageBox.Show(this, ex.Message, "Hiba", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
-    var prev = combo.SelectedItem as Mon;
     combo.Items.Clear();
     foreach (var m in mons) combo.Items.Add(m);
-    if (mons.Count > 0) combo.SelectedIndex = prev == null ? 0 : Math.Max(0, mons.FindIndex(x => x.Gdi == prev.Gdi));
+    if (mons.Count > 0) combo.SelectedIndex = Math.Max(0, mons.FindIndex(x => x.Gdi == selGdi));
   }
 
   // ---------- UI helperek ----------
@@ -944,17 +1273,16 @@ class MainForm : Form {
     return new Label { Text = text, ForeColor = c, AutoSize = true, UseMnemonic = false, Font = new Font("Segoe UI", size, st), Anchor = AnchorStyles.Left | AnchorStyles.Top };
   }
 
-  Button Btn(string text) {
-    var b = new Button { Text = text, FlatStyle = FlatStyle.Flat, BackColor = ChipBg, ForeColor = Fg, AutoSize = true, Cursor = Cursors.Hand,
-                         Padding = new Padding(S(6), S(1), S(6), S(1)), Margin = new Padding(S(4), S(2), 0, S(2)) };
-    b.FlatAppearance.BorderSize = 0;
-    b.FlatAppearance.MouseOverBackColor = Color.FromArgb(60, 60, 76);
-    return b;
+  // primary: teli zold (Mindet javítsd), kulonben keretes
+  Button Btn(string text, bool primary = false) {
+    return new RoundBtn { Text = text, AutoSize = true, Dpi = scale, Font = new Font("Segoe UI", 9.5f, primary ? FontStyle.Bold : FontStyle.Regular),
+                          Fill = primary ? Accent : CardBg, Hover = primary ? Mix(Accent, Fg, 0.15) : Soft, Line = primary ? Color.Empty : Border,
+                          ForeColor = primary ? OnAccent : Fg, Padding = new Padding(S(10), S(3), S(10), S(3)), Margin = new Padding(S(6), S(6), 0, S(6)) };
   }
 
   Button CopyBtn(string val) {
     var b = Btn("Másol");
-    b.Anchor = AnchorStyles.Right;
+    b.Anchor = AnchorStyles.Right | AnchorStyles.Top;
     b.Click += (s, e) => {
       try { Clipboard.SetText(val); b.Text = "Másolva ✓"; }
       catch (ExternalException) { b.Text = "Foglalt – újra"; }  // mas program epp fogja a vagolapot
@@ -962,17 +1290,27 @@ class MainForm : Form {
     return b;
   }
 
+  // "Cim  ·  alcim": a cim nagy felkover, az alcim halvany sor alatta
   TableLayoutPanel Card(string title) {
-    var t = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = CardBg,
-                                   Padding = new Padding(S(16), S(12), S(16), S(14)), Margin = new Padding(S(6)), ColumnCount = 3 };
+    var t = new CardBox { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = CardBg, Dpi = scale,
+                          Padding = new Padding(S(22), S(18), S(22), S(18)), Margin = new Padding(S(8)), ColumnCount = 3 };
     t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
     t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
     t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-    var h = L(title.ToUpper(), Muted, 8.5f, FontStyle.Bold);
-    h.Margin = new Padding(0, 0, 0, S(8));
+    var parts = title.Split(new[] { "  ·  " }, 2, StringSplitOptions.None);
+    var h = L(parts[0], Fg, 13f, FontStyle.Bold);
+    h.Margin = new Padding(0, 0, 0, parts.Length > 1 ? S(2) : S(12));
     Span(t, h, SizeType.AutoSize);
+    if (parts.Length > 1) {
+      var sub = L(parts[1], Muted, 9f);
+      sub.Margin = new Padding(0, 0, 0, S(12));
+      Span(t, sub, SizeType.AutoSize);
+    }
     return t;
   }
+
+  // kis nagybetus, halvany szakaszcim a kartyan belul (pl. JÁTÉKONKÉNTI PROFILOK)
+  Label Caption(string text) { var l = L(text.ToUpper(), Muted, 8f, FontStyle.Bold); l.Margin = new Padding(0, S(16), 0, S(6)); return l; }
 
   void FixedHeight(TableLayoutPanel card) { card.AutoSize = false; card.Height = S(520); card.MinimumSize = new Size(0, S(520)); }
 
@@ -1024,16 +1362,26 @@ class MainForm : Form {
     return v == Nv.VsyncOn ? "On" : v == Nv.VsyncOff ? "Off" : v == Nv.VsyncFast ? "Fast Sync" : v == Nv.VsyncApp ? "Alkalmazás vezérli" : "Egyéb (0x" + v.ToString("X") + ")";
   }
 
-  void Check(TableLayoutPanel t, string name, bool? ok, string detail, Action fix = null) {
+  // reboot: a javitas csak ujrainditas utan el -> utana rakerdez
+  void Check(TableLayoutPanel t, string name, bool? ok, string detail, Action fix = null, bool reboot = false) {
     if (ok == false) bad++;
+    if (ok != null) total++;
     if (ok == false && fix != null) fixes.Add(fix);
     Button b = null;
     if (ok != true && fix != null) {
       b = Btn("Javítás");
-      b.Anchor = AnchorStyles.Right;
-      b.Click += (s, e) => RunFix(fix);
+      b.Anchor = AnchorStyles.Right | AnchorStyles.Top;  // a kartya utolso sora megnyulhat: a gomb ne csusszon a kozepere
+      b.Click += (s, e) => { if (RunFix(fix) && reboot) AskReboot(false); };
     }
-    Row(t, name, (ok == true ? "✔  " : ok == false ? "✖  " : "•  ") + detail, ok == true ? Accent : ok == false ? Warn : Muted, b);
+    Color c = ok == true ? Accent : ok == false ? Warn : Muted;
+    var pill = new Pill { Text = ok == true ? "OK" : ok == false ? "JAVÍTANDÓ" : "INFO", Fill = Mix(CardBg, c, dark ? 0.24 : 0.14), ForeColor = c, Dpi = scale,
+                          Font = new Font("Segoe UI", 7.5f, FontStyle.Bold), Padding = new Padding(S(6), S(1), S(6), S(1)), Margin = new Padding(0, S(1), S(8), 0) };
+    var text = L(detail, ok == null ? Muted : Fg); text.Margin = Padding.Empty;
+    // TableLayoutPanel: a hosszu szoveget a cella szelessegere tordeli (FlowLayoutPanel-ben levagodna)
+    var val = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty };
+    val.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); val.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+    val.Controls.Add(pill, 0, 0); val.Controls.Add(text, 1, 0);
+    RowCtl(t, name, val, b);
   }
 
   // mindet lefuttatja; az elso hibat a vegen dobja tovabb (pl. admin jog kell), hogy a tobbi ne maradjon ki miatta
@@ -1051,10 +1399,12 @@ class MainForm : Form {
                : id == Nv.RefreshRate ? "Preferred refresh rate" : id == Nv.PreRender ? "Low Latency" : "0x" + a[1];
       return a[0] == "nv" ? "NVIDIA: " + n : "NVCP profil " + a[2] + ": " + n;
     }
-    if (a[0] == "reg") return a[2] == "HwSchMode" ? "HAGS" : a[2] == "AutoGameModeEnabled" ? "Windows Game Mode" : a[2] == "DirectXUserGlobalSettings" ? "Windows VRR / ablakos optimalizálás" : a[2];
+    if (a[0] == "reg") return a[2] == "HwSchMode" ? "HAGS" : a[2] == "AutoGameModeEnabled" ? "Windows Game Mode" : a[2] == "DirectXUserGlobalSettings" ? "Windows VRR / ablakos optimalizálás"
+                            : a[2] == "NV_Modes" ? "GPU-skálázott felbontások" : a[2] == "RMHdcpKeyglobZero" ? "HDCP" : a[2];
     if (a[0] == "rtss") return "RTSS limit: " + System.IO.Path.GetFileName(a[1]);
     if (a[0] == "rtsskey") return "RTSS " + a[1] + ": " + System.IO.Path.GetFileName(a[2]);
     if (a[0] == "mode") return "Frissítési ráta: " + a[1];
+    if (a[0] == "edid") { var p = a[1].Split('\\'); return "CRU override: " + (p.Length > 5 ? p[4] + " " + p[5] : a[1]); }
     return what;
   }
 
@@ -1090,8 +1440,8 @@ class MainForm : Form {
   }
 
   // "Mindet javítsd" utan: a HAGS es a driver egy resze csak ujrainditas utan el
-  void AskReboot() {
-    if (MessageBox.Show(this, "Kész, minden javítás lefutott.\n\nA HAGS és a driver-beállítások egy része csak a gép újraindítása után él teljesen, ezért érdemes most újraindítani.\nElőtte mentsd el a nyitott munkáidat!\n\nÚjraindítod most a gépet?",
+  void AskReboot(bool all = true) {
+    if (MessageBox.Show(this, (all ? "Kész, minden javítás lefutott." : "Kész.") + "\n\nA HAGS, a skálázott felbontások, a HDCP és a driver-beállítások egy része csak a gép újraindítása után él teljesen, ezért érdemes most újraindítani.\nElőtte mentsd el a nyitott munkáidat!\n\nÚjraindítod most a gépet?",
                         "Újraindítás", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) {
       MessageBox.Show(this, "Rendben, most nem indítom újra.\n\nDe indítsd újra a gépet, amint tudod, mert addig nem minden javítás él!",
                       "Újraindítás később", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -1177,8 +1527,9 @@ class MainForm : Form {
     }
 
     protected override void OnPaint(PaintEventArgs e) {
+      e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
       for (int i = 0; i < rects.Count; i++) {
-        using (var b = new SolidBrush(Items[i].Bg)) e.Graphics.FillRectangle(b, rects[i]);
+        using (var p = Round(rects[i], 6 * Dpi)) using (var b = new SolidBrush(Items[i].Bg)) e.Graphics.FillPath(b, p);
         TextRenderer.DrawText(e.Graphics, Items[i].Text, Items[i].Bold ? bold : normal, rects[i], Items[i].Fg,
                               TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
       }
@@ -1240,9 +1591,11 @@ class MainForm : Form {
 
     // Frissitesi rata + timing + CRU kalkulator
     var rate = Card("Frissítési ráta & timing");
-    var big = L(hz.ToString("0.0000", Inv) + " Hz", Accent, 30f, FontStyle.Bold);
-    big.Margin = new Padding(0, 0, 0, S(6));
-    Span(rate, big, SizeType.AutoSize);
+    var bigRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, S(8)) };
+    var big = L(hz.ToString("0.0000", Inv), Fg, 30f, FontStyle.Bold); big.Margin = Padding.Empty;
+    var unit = L("Hz", Muted, 13f); unit.Margin = new Padding(0, S(22), 0, 0);
+    bigRow.Controls.Add(big); bigRow.Controls.Add(unit);
+    Span(rate, bigRow, SizeType.AutoSize);
     Row(rate, "Windows szerint", m.RrNum + " / " + m.RrDen + "  =  " + F3(m.WinHz) + " Hz");
     Row(rate, "Frametime", F3(1000 / hz) + " ms");
     if (m.ScanOrder == 2) Row(rate, "Pásztázás", "INTERLACED", Warn);
@@ -1250,7 +1603,7 @@ class MainForm : Form {
       Row(rate, "Pixel clock", F2(m.PixelRate / 1e6) + " MHz");
       Row(rate, "Total", Res(m.TotalW, m.TotalH) + "   (blank " + (m.TotalW - m.ActiveW) + " / " + (m.TotalH - m.ActiveH) + ")");
       Row(rate, "Vízszintes frekv.", F3(m.HFreq / 1000) + " kHz");
-      var target = new NumericUpDown { DecimalPlaces = 3, Minimum = 1, Maximum = 1000, Value = (decimal)Math.Round(hz), BackColor = ChipBg, ForeColor = Fg,
+      var target = new NumericUpDown { DecimalPlaces = 3, Minimum = 1, Maximum = 1000, Value = (decimal)Math.Round(hz), BackColor = Soft, ForeColor = Fg,
                                        BorderStyle = BorderStyle.FixedSingle, Width = S(110) };
       RowCtl(rate, "CRU cél Hz", target);
       var result = L("", Fg);
@@ -1318,7 +1671,7 @@ class MainForm : Form {
     liveIn = Row(stats, "VRR tartományban", "–");
     liveLfc = Row(stats, "VRR min alatt (LFC)", "–");
     liveOver = Row(stats, "Refresh fölött", "–");
-    graph = new Graph { Dock = DockStyle.Fill, MinimumSize = new Size(0, S(240)), BackColor = Bg, Margin = Padding.Empty,
+    graph = new Graph { Dock = DockStyle.Fill, MinimumSize = new Size(0, S(240)), BackColor = Soft, Margin = Padding.Empty,
                         Data = samples, CapFt = liveCapFt, MinFt = liveMinFt, LowFt = liveLowFt };
     var split = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, Margin = Padding.Empty };
     split.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -1331,14 +1684,20 @@ class MainForm : Form {
 
     // G-SYNC checklist (Blur Busters G-SYNC 101 + EDID + Windows)
     var chk = Card("G-SYNC / FreeSync checklist  ·  Blur Busters");
-    bad = 0; fixes.Clear();
-    summary = L("", Fg, 11f, FontStyle.Bold);
-    summary.Margin = new Padding(0, 0, 0, S(6));
-    fixAll = Btn("Mindet javítsd"); fixAll.Anchor = AnchorStyles.Right; fixAll.Visible = false;
+    bad = 0; total = 0; fixes.Clear();
+    // osszegzo: nagy szam (rendben / osszes) + sav + Mindet javítsd
+    var sumBox = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 2, BackColor = Soft, Padding = new Padding(S(16), S(12), S(16), S(14)), Margin = new Padding(0, 0, 0, S(12)) };
+    sumBox.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); sumBox.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+    var numRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+    summaryNum = L("", Fg, 24f, FontStyle.Bold); summaryNum.Margin = Padding.Empty;
+    summary = L("", Muted, 10f); summary.Margin = new Padding(S(4), S(16), 0, 0);
+    numRow.Controls.Add(summaryNum); numRow.Controls.Add(summary);
+    summaryBar = new Bar { Height = S(8), Dock = DockStyle.Top, Track = Mix(Soft, Muted, 0.25), Fill = Accent, Margin = new Padding(0, S(6), S(16), 0) };
+    fixAll = Btn("Mindet javítsd", true); fixAll.Anchor = AnchorStyles.Right; fixAll.Visible = false;
     fixAll.Click += (s, e) => { if (RunFix(() => RunAll(fixes.ToList()))) AskReboot(); };
-    int sr = chk.RowCount++;
-    chk.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-    chk.Controls.Add(summary, 0, sr); chk.SetColumnSpan(summary, 2); chk.Controls.Add(fixAll, 2, sr);
+    sumBox.Controls.Add(numRow, 0, 0); sumBox.Controls.Add(fixAll, 1, 0); sumBox.SetRowSpan(fixAll, 2);
+    sumBox.Controls.Add(summaryBar, 0, 1);
+    Span(chk, sumBox, SizeType.AutoSize);
 
     Dictionary<uint, uint> nv = null; string nvErr = null;
     try { nv = Nv.Global(Nv.GsyncGlobal, Nv.GsyncApp, Nv.Vsync, Nv.PreRender, Nv.Power, Nv.RefreshRate); }
@@ -1354,12 +1713,15 @@ class MainForm : Form {
             () => Nv.SetGlobal(Nv.RefreshRate, rr | 1));
       uint vs = nv.TryGetValue(Nv.Vsync, out v) ? v : Nv.VsyncApp;
       Check(chk, "V-SYNC (NVCP)", vs == Nv.VsyncOn, vs == Nv.VsyncOn ? "On" : VsyncName(vs) + " → On kell", () => Nv.SetGlobal(Nv.Vsync, Nv.VsyncOn));
-      // az NVCP kapcsolója rejtett: NVAPI-val nem írható (-160), ezert nincs Javítás gomb; olvasni a DRS fajlbol tudjuk
+      // Low Latency On = "Maximum pre-rendered frames" 1 (NVAPI-val irhato). Az NVCP sajat kapcsoloja (0x0005F543) es az Ultra (0x10835000)
+      // nincs a driver NVAPI-s listajaban (Set -> -160), ezert azt csak a DRS fajlbol olvassuk: Ultra-t csak kezzel lehet On-ra tenni.
+      uint pr = nv.TryGetValue(Nv.PreRender, out v) ? v : 0;  // nincs beallitva = Off (az alkalmazas vezerli)
       int? ll = null;
       try { ll = Nv.LowLatency(nv); } catch { }
-      if (ll != null)
-        Check(chk, "Low Latency Mode", ll == 1, ll == 1 ? "On" : (ll == 2 ? "Ultra" : ll == 0 ? "Off" : "Egyéb (" + ll + ")") + " → NVCP-ben kézzel: On (NEM Ultra)");
-      else Check(chk, "Low Latency Mode", null, "nem olvasható – kézzel ellenőrizd az NVCP-ben: On legyen (NEM Ultra)");
+      if (ll == 2) Check(chk, "Low Latency Mode", false, "Ultra → NVCP-ben kézzel: On (az Ultra kapcsolót a driver kívülről nem engedi írni)");
+      else Check(chk, "Low Latency Mode", pr == 1,
+                 pr == 1 ? (ll == 0 ? "On (max. 1 előre renderelt frame; az NVCP-ben Off-nak látszhat)" : "On") : (pr == 0 ? "Off" : "Egyéb (" + pr + " frame)") + " → On kell",
+                 () => Nv.SetGlobal(Nv.PreRender, 1));
       uint pw = nv.TryGetValue(Nv.Power, out v) ? v : 5;  // nincs beallitva = driver default (Normál)
       Check(chk, "Power management", pw == 1, pw == 1 ? "Prefer maximum performance"
             : (pw == 0 ? "Adaptive" : pw == 5 ? "Normál" : "Egyéb (" + pw + ")") + " → Prefer maximum performance kell", () => Nv.SetGlobal(Nv.Power, 1));
@@ -1402,12 +1764,33 @@ class MainForm : Form {
       Check(chk, "VRR tartomány (EDID)", lfc && top, ae.MinV + "–" + ae.MaxV + " Hz" + (!top ? " → a max kisebb, mint a refresh" : !lfc ? " → túl szűk, nincs LFC (max ≥ 2× min kell)" : "  ·  LFC ok"));
     } else if (ae == null) Check(chk, "VRR tartomány (EDID)", null, "az EDID nem olvasható");
     else Check(chk, "VRR tartomány (EDID)", false, "Nincs range limits az EDID-ben → CRU-ban add hozzá");
+    if (m.EdidKey != null && ae != null) {
+      string cut = "", cerr = null; byte[] clean = null;
+      try { clean = Cru.Clean(ae.Raw, out cut); } catch (Exception ex) { cerr = ex.Message; }
+      string key = m.EdidKey; byte[] cl = clean;
+      if (cerr != null) Check(chk, "CRU: felesleges felbontások", null, cerr);
+      else Check(chk, "CRU: felesleges felbontások", clean == null,
+                 clean == null ? "Csak a natív felbontás maradt (max Hz + 60 Hz)" : "Törlendő: " + cut, () => Cru.Write(key, cl), true);
+    }
+    // a CRU listajaban a nem aktiv profilok: nem csatlakoztatott monitor peldanyok override-ja
+    var activeKeys = new HashSet<string>(combo.Items.Cast<Mon>().Where(x => x.EdidKey != null).Select(x => x.EdidKey), StringComparer.OrdinalIgnoreCase);
+    List<string> stale = null;
+    try { stale = Cru.Overrides().Where(k => !activeKeys.Contains(k)).ToList(); } catch { }
+    if (stale != null)
+      Check(chk, "CRU: inaktív profilok", stale.Count == 0, stale.Count == 0 ? "Nincs" : stale.Count + " nem csatlakoztatott monitor override-ja → törlés",
+            () => { foreach (var k in stale) Cru.Delete(k); }, true);
     Check(chk, "Reflex-es játék", null, "Reflex On (+Boost) – felülírja a Low Latency Mode-ot");
 
     int? hags = Win.Hags();
     Check(chk, "HW GPU ütemezés (HAGS)", hags == 2 ? true : hags == 1 ? false : (bool?)null,
           hags == 2 ? "Be" : hags == 1 ? "Ki (DLSS frame gen-hez kell)" : "Windows alapértelmezett",
-          () => { Win.SetHags(); MessageBox.Show(this, "HAGS bekapcsolva – a gép újraindítása után él.", "HAGS"); });
+          Win.SetHags, true);
+    bool? scaled = Win.ScaledRemoved();
+    if (scaled != null)
+      Check(chk, "GPU-skálázott felbontások", scaled, scaled == true ? "Törölve (mint az SRE Delete all)" : "A driver hozzáadja őket → törlés (mint az SRE Delete all)", Win.RemoveScaled, true);
+    bool? hdcp = Win.HdcpOff();
+    if (hdcp != null)
+      Check(chk, "HDCP", hdcp, hdcp == true ? "Kikapcsolva" : "Be → ki (DRM-es videó, pl. Netflix HD, nem fog menni)", Win.DisableHdcp, true);
     int? gm = Win.GameMode();
     Check(chk, "Windows Game Mode", gm != 0, gm != 0 ? "Be" : "Ki", Win.SetGameMode);
     string wvrr = Win.DxGet("VRROptimizeEnable"), weo = Win.DxGet("SwapEffectUpgradeEnable");
@@ -1432,9 +1815,7 @@ class MainForm : Form {
                  "NVIDIA Reflex mód: DLSS Frame Generation-ös játékokhoz.", Muted, 9f);
     note.Margin = new Padding(0, S(8), 0, 0);
     Span(rtss, note, SizeType.AutoSize);
-    var gh = L("JÁTÉKONKÉNTI PROFILOK (felülírják a globálisat)", Muted, 8.5f, FontStyle.Bold);
-    gh.Margin = new Padding(0, S(16), 0, S(4));
-    Span(rtss, gh, SizeType.AutoSize);
+    Span(rtss, Caption("Játékonkénti profilok · felülírják a globálisat"), SizeType.AutoSize);
     int profiles = 0;
     try {
       foreach (var p in Rtss.Games()) {
@@ -1478,7 +1859,7 @@ class MainForm : Form {
       var flow = new Chips { Tip = tip, Dpi = scale, Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top, Margin = Padding.Empty };
       foreach (int f in kv.Value) {
         bool cur = curRes && f == m.CurHz, inEdid = edid == null || edid.Has(kv.Key.Width, kv.Key.Height, f);
-        flow.Items.Add(new Chips.Chip { Text = f.ToString(), Bold = cur, Fg = cur ? Color.Black : inEdid ? Fg : Color.FromArgb(95, 95, 108), Bg = cur ? Accent : inEdid ? ChipBg : DimChip,
+        flow.Items.Add(new Chips.Chip { Text = f.ToString(), Bold = cur, Fg = cur ? OnAccent : inEdid ? Fg : Mix(Muted, CardBg, 0.35), Bg = cur ? Accent : inEdid ? ChipBg : DimChip,
                                         Tip = Res(kv.Key.Width, kv.Key.Height) + " @ " + f + " Hz" + (inEdid ? "  ·  EDID-ben van" : "  ·  nincs az EDID-ben") });
       }
       mg.Controls.Add(rl, 0, r); mg.Controls.Add(flow, 1, r);
@@ -1528,8 +1909,11 @@ class MainForm : Form {
     Span(ec, Scroller(eg), SizeType.Percent);
     content.Controls.Add(ec, 1, 3);
 
-    summary.Text = bad == 0 ? "✔ Minden rendben" : "✖ " + bad + " dolog nem stimmel";
-    summary.ForeColor = bad == 0 ? Accent : Warn;
+    summaryNum.Text = (total - bad) + " / " + total;
+    summaryNum.ForeColor = bad == 0 ? Accent : Fg;
+    summary.Text = bad == 0 ? "rendben  ·  minden beállítás jó" : "rendben  ·  " + bad + " javítandó";
+    summaryBar.Value = total == 0 ? 0 : (total - bad) / (double)total;
+    summaryBar.Fill = bad == 0 ? Accent : Yellow;
     fixAll.Visible = fixes.Count > 0; fixAll.Text = "Mindet javítsd (" + fixes.Count + ")";
     content.ResumeLayout();
   }

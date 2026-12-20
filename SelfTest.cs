@@ -45,6 +45,58 @@ static class SelfTest {
     Assert(Nv.LowLatency(file(new[] { twice }), new Dictionary<uint, uint> { { 0x1057EB71, 1 } }) == null, "DRS: keves globalis ertek -> null");
   }
 
+  // 128 byte-os blokk: head az elejen, tail a vegen, kozte nulla
+  static byte[] Blk(string head, string tail) {
+    Func<string, byte[]> hex = s => s.Split(' ').Where(x => x.Length > 0).Select(x => Convert.ToByte(x, 16)).ToArray();
+    var b = new byte[128]; var h = hex(head); var t = hex(tail);
+    h.CopyTo(b, 0); t.CopyTo(b, 128 - t.Length);
+    return b;
+  }
+
+  // valodi EDID (AOC AG276QZD2): base DTD 2560x1440@60 + range + nev, CTA: VCDB / Colorimetry / HDR / FreeSync, DisplayID: 2560x1440@280
+  static byte[] AocEdid() {
+    return Blk("00 FF FF FF FF FF FF 00 05 E3 10 A6 CD 03 00 00 1D 23 01 04 B5 3B 21 78 3F B9 F5 AF 4D 3D B6 24 0E 50 54 00 00 00 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 " +
+               "83 66 00 A0 A0 A0 A8 50 30 20 35 00 80 68 21 00 00 1E 00 00 00 FD 0E 30 19 C8 C8 82 01 0A 20 20 20 20 20 20 00 00 00 FC 00 41 47 32 37 36 51 5A 44 32 0A 20 20 20 " +
+               "00 00 00 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02", "AA")
+      .Concat(Blk("02 03 27 80 E2 00 EA E3 05 E3 01 E6 06 07 01 8B 4B 02 74 1A 00 00 03 01 30 F0 00 00 00 00 00 00 18 01", "25"))
+      .Concat(Blk("70 12 79 00 00 03 01 14 84 FA 01 00 FF 09 3F 01 2F 80 1F 00 9F 05 A7 00 02 00 04", "77 90")).ToArray();
+  }
+
+  static void CruTests() {
+    var aoc = AocEdid();
+    var ae = Edid.Parse(aoc);
+    Assert(ae.Error == null && ae.Has(2560, 1440, 60) && ae.Timings.Any(t => t.W == 2560 && t.H == 1440 && Math.Abs(t.Hz - 280) < 1), "CRU: valodi EDID 1440p 60 + 280 Hz");
+    string what;
+    Assert(Cru.Clean(aoc, out what) == null, "CRU: a mar tiszta valodi EDID-en nincs mit torolni");
+
+    // ugyanez teleszemetelve: established + standard, base DTD 1080p60, CTA Video + Audio + CTA DTD 1080p60
+    var dirty = (byte[])aoc.Clone();
+    dirty[35] = 0x21; dirty[38] = 0xD1; dirty[39] = 0xC0;
+    var dtd1080 = new byte[] { 0x02, 0x3A, 0x80, 0x18, 0x71, 0x38, 0x2D, 0x40, 0x58, 0x2C, 0x45, 0, 0x80, 0x68, 0x21, 0, 0, 0x1E };
+    dtd1080.CopyTo(dirty, 108);
+    var cta = new byte[] { 0x42, 0x10, 0x04, 0x23, 0x09, 0x07, 0x07 }.Concat(aoc.Skip(132).Take(35)).ToArray();
+    for (int i = 128; i < 256; i++) dirty[i] = 0;
+    dirty[128] = 2; dirty[129] = 3; dirty[130] = (byte)(4 + cta.Length); dirty[131] = 0x80;
+    cta.CopyTo(dirty, 132); dtd1080.CopyTo(dirty, 132 + cta.Length);
+    var clean = Cru.Clean(dirty, out what);
+    Assert(clean != null && clean.SequenceEqual(aoc), "CRU: a szemetes EDID-bol pontosan a tiszta lesz (byte-ra, checksummal)");
+    Assert(what.Contains("Established ×2") && what.Contains("Standard") && what.Contains("DTD 1920x1080@60") && what.Contains("CTA Audio") && what.Contains("CTA Video"),
+           "CRU: felsorolja, mi kerult ki: " + what);
+
+    // HDMI VSDB marad (kulonben HDMI-n DVI mod), a nativ max Hz CTA DTD-ben is megmarad
+    var hd = (byte[])aoc.Clone();
+    for (int i = 128; i < 256; i++) hd[i] = 0;
+    var vsdb = new byte[] { 0x65, 0x03, 0x0C, 0x00, 0x10, 0x00 };
+    var dtd144 = new byte[] { 0x53, 0xE9, 0x00, 0xA0, 0xA0, 0xA0, 0x55, 0x50, 0x30, 0x20, 0x35, 0, 0x80, 0x68, 0x21, 0, 0, 0x1A };  // 2560x1440, 2720x1525, 597.31 MHz -> 144 Hz
+    hd[128] = 2; hd[129] = 3; hd[130] = (byte)(4 + vsdb.Length); vsdb.CopyTo(hd, 132); dtd144.CopyTo(hd, 132 + vsdb.Length);
+    hd[126] = 1; hd = hd.Take(256).ToArray();
+    hd[35] = 0x21;
+    var hc = Cru.Clean(hd, out what);
+    var he = hc == null ? null : Edid.Parse(hc);
+    Assert(he != null && he.Has(2560, 1440, 60) && he.Timings.Any(t => t.Src == "CTA DTD" && t.W == 2560 && Math.Abs(t.Hz - 144) < 1) && hc.Skip(132).Take(6).SequenceEqual(vsdb),
+           "CRU: HDMI VSDB es a CTA DTD-ben levo nativ max Hz marad");
+  }
+
   static int Main() {
     DrsTests();
     var e = Edid.Parse(BaseEdid());
@@ -122,6 +174,8 @@ static class SelfTest {
     var pw = new[] { "[Framerate]", "Limit=60", "PassiveWait=1", "[OSD]", "PassiveWait=1" };
     Assert(string.Join("|", Rtss.WithFramerate(pw, "PassiveWait=0")) == "[Framerate]|PassiveWait=0|Limit=60|[OSD]|PassiveWait=1", "RTSS: PassiveWait csak a [Framerate]-ben valtozik");
     Assert(Rtss.Get(pw, "PassiveWait") == "1" && Rtss.Get(ini, "SyncLimiter") == "1" && Rtss.Get(ini, "X") == null, "RTSS: Get csak a [Framerate]-bol olvas");
+
+    CruTests();
 
     Assert(Win.DxMerge(null, "VRROptimizeEnable", "1") == "VRROptimizeEnable=1;", "DX: ures ertekbol");
     Assert(Win.DxMerge("VRROptimizeEnable=0;SwapEffectUpgradeEnable=1;", "VRROptimizeEnable", "1") == "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;", "DX: meglevo kulcs csere, a tobbi marad");
